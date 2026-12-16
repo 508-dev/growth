@@ -19,7 +19,7 @@ const config = {
   })),
 };
 
-async function fixture(t, sendBuffer) {
+async function fixture(t, sendBuffer, discover) {
   const path = await mkdtemp(join(tmpdir(), 'editorial-http-'));
   const dbPath = join(path, 'test.sqlite');
   let at = '2026-03-08T07:30:00.000Z';
@@ -33,7 +33,7 @@ async function fixture(t, sendBuffer) {
   }
 
   async function start() {
-    app = createApp({ dbPath, config, clock: () => new Date(at), sendBuffer });
+    app = createApp({ dbPath, config, clock: () => new Date(at), sendBuffer, discover });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
     base = `http://127.0.0.1:${app.server.address().port}`;
@@ -66,11 +66,14 @@ async function fixture(t, sendBuffer) {
     const result = await api(`drafts/${draft.id}/${action}`, { body: { version: draft.version, ...body }, ...options });
     return result.draft ?? result.error;
   };
-  async function scheduled(item) {
-    const review = await act(await draft(item ?? await idea()), 'submit');
-    return act(await act(review, 'approve'), 'schedule', { scheduledAt: '2026-03-09T06:30:00Z' });
+  async function approved(item, channel) {
+    const review = await act(await draft(item ?? await idea(), undefined, channel), 'submit');
+    return act(review, 'approve');
   }
-  return { api, idea, draft, act, scheduled, setTime: value => { at = value; }, start, stop, dbPath };
+  async function scheduled(item) {
+    return act(await approved(item), 'schedule', { scheduledAt: '2026-03-09T06:30:00Z' });
+  }
+  return { api, idea, draft, act, approved, scheduled, setTime: value => { at = value; }, start, stop, dbPath };
 }
 
 test('scopes IDs, actions, summaries, activity, and automation', async t => {
@@ -288,4 +291,138 @@ test('reports overview preferences and keeps the newest 50 activity events per a
   assert.ok(owner.activity.every(event => event.draftId !== oldest.id));
   assert.deepEqual((await api('state', { role: 'editor' })).activity, owner.activity.slice(0, 50));
   assert.deepEqual((await api('summary')).brands.map(({ id }) => id), ['tide', 'fern']);
+});
+
+test('catalog writes require an owner and state exposes account data only to the owner', async t => {
+  const { api } = await fixture(t);
+  const accountPaths = ['accounts', 'accounts/fixture/discover', 'accounts/fixture/archive'];
+  const channelPaths = ['channels', 'channels/fixture/archive'];
+  for (const role of ['editor', 'agent', 'reader']) {
+    for (const path of [...accountPaths, ...channelPaths]) {
+      await api(path, { role, body: {}, status: 403 });
+    }
+  }
+  const owner = await api('state');
+  assert.ok(Array.isArray(owner.accounts));
+  assert.ok(owner.networks.some(network => network.id === 'bluesky'));
+  assert.ok(owner.brands[0].channels.some(channel => channel.id === 'threads'));
+  assert.equal(Object.hasOwn(await api('state', { role: 'editor' }), 'accounts'), false);
+  assert.equal(Object.hasOwn(await api('summary'), 'accounts'), false);
+});
+
+function useTestToken(t, name, token) {
+  const previous = process.env[name];
+  process.env[name] = token;
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+test('enforces channel limits on approval and send while allowing drafts over the limit', async t => {
+  useTestToken(t, 'BUFFER_TOKEN', 'fictional-legacy-token');
+  let calls = 0;
+  const { api, idea, act, approved, dbPath } = await fixture(t, async () => {
+    calls++;
+    return { status: 'success', id: 'fixture-draft' };
+  });
+  const item = await idea();
+  const state = await api('state');
+  const channel = state.brands[0].channels.find(channel => channel.id === 'threads');
+  const overLimit = 'x'.repeat(channel.limit - 2) + 'é ';
+  const { draft: created } = await api('drafts', {
+    status: 201, body: { ideaId: item.id, channel: channel.id, text: overLimit },
+  });
+  assert.equal(created.text, overLimit);
+  const review = await act(created, 'submit');
+  assert.equal((await act(review, 'approve', {}, { status: 400 })).code, 'channel_limit_exceeded');
+
+  const ready = await approved(item);
+  // Model an older approved draft whose text predates the current limit.
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare('UPDATE drafts SET text = ? WHERE id = ?').run(overLimit, ready.id);
+  } finally {
+    db.close();
+  }
+  assert.equal((await act(ready, 'buffer', {}, { status: 400 })).code, 'channel_limit_exceeded');
+  assert.equal(calls, 0);
+  assert.equal((await api('state')).drafts.find(draft => draft.id === ready.id).version, ready.version);
+  await api('drafts', { status: 400, body: { ideaId: item.id, channel: 'x', text: 'Draft' } });
+});
+
+test('hands off an unscheduled approved draft using its account token and reconciles back to approved', async t => {
+  useTestToken(t, 'BUFFER_TOKEN', 'fictional-legacy-token');
+  useTestToken(t, 'GROWTH_BUFFER_TEST_ACCOUNT', 'fictional-account-token');
+  const requests = [];
+  const outcomes = [
+    { status: 'rejected', message: 'Rejected fixture' },
+    { status: 'uncertain', message: 'Uncertain fixture' },
+    { status: 'success', id: 'fixture-buffer-draft' },
+  ];
+  const target = { id: 'fictional-target', name: 'Fictional target', network: 'threads' };
+  const { api, idea, approved, act } = await fixture(t, async request => {
+    requests.push(request);
+    return outcomes.shift();
+  }, async () => [target]);
+  await api('accounts', {
+    body: { id: 'test-account', name: 'Fixture account', provider: 'buffer', plan: 'free', remoteId: 'fictional-organization' },
+  });
+  await api('accounts/test-account/discover', { body: {} });
+  const { channel } = await api('channels', {
+    body: { brandId: 'tide', name: 'Fixture destination', network: 'threads', accountId: 'test-account', targetId: target.id },
+  });
+  const ready = await approved(undefined, channel.id);
+  assert.equal(ready.scheduledAt, null);
+  assert.ok(ready.allowedActions.includes('buffer'));
+  await act(ready, 'buffer', {}, { role: 'editor', status: 403 });
+
+  const rejected = await api(`drafts/${ready.id}/buffer`, { body: { version: ready.version } });
+  assert.equal(rejected.draft.status, 'approved');
+  assert.equal(rejected.message, 'Rejected fixture');
+  assert.equal((await api('state')).activity[0].action, 'buffer_rejected');
+  const uncertain = await act(rejected.draft, 'buffer');
+  assert.equal(uncertain.status, 'uncertain');
+  await act(uncertain, 'buffer', {}, { status: 403 });
+  const absent = await act(uncertain, 'resolve', { found: false });
+  assert.equal(absent.status, 'approved');
+  assert.equal(absent.scheduledAt, null);
+  const completed = await act(absent, 'buffer');
+  assert.equal(completed.status, 'buffer_draft');
+  assert.equal(completed.bufferId, 'fixture-buffer-draft');
+  assert.equal(completed.scheduledAt, null);
+  assert.deepEqual(requests, Array.from({ length: 3 }, () => ({
+    token: 'fictional-account-token', channelId: target.id, network: 'threads', text: ready.text,
+  })));
+
+  const pending = await approved(undefined, channel.id);
+  await api(`channels/${channel.id}/archive`, { body: {} });
+  const state = await api('state');
+  assert.equal(state.brands[0].channels.find(entry => entry.id === channel.id).archived, true);
+  assert.ok(!state.drafts.find(draft => draft.id === pending.id).allowedActions.includes('buffer'));
+  await act(pending, 'buffer', {}, { status: 403 });
+  await api('drafts', { status: 400, body: { ideaId: (await idea()).id, channel: channel.id, text: 'Draft' } });
+  assert.equal(requests.length, 3);
+});
+
+test('applies both the Bluesky grapheme and UTF-8 byte caps', async t => {
+  const { api, idea, act } = await fixture(t);
+  const { channel } = await api('channels', { body: { brandId: 'tide', name: 'Fictional Bluesky', network: 'bluesky' } });
+  const item = await idea();
+  const reviewText = async text => {
+    const { draft } = await api('drafts', { status: 201, body: { ideaId: item.id, channel: channel.id, text } });
+    return act(draft, 'submit');
+  };
+
+  const tooManyGraphemes = await reviewText('x'.repeat(301));
+  const graphemeError = await act(tooManyGraphemes, 'approve', {}, { status: 400 });
+  assert.match(graphemeError.message, /300 graphemes/);
+
+  const byteLimit = 'é' + '\u0301'.repeat(1499);
+  const tooManyBytes = await reviewText(byteLimit + '\u0301');
+  const byteError = await act(tooManyBytes, 'approve', {}, { status: 400 });
+  assert.match(byteError.message, /3000 bytes/);
+
+  assert.equal((await act(await reviewText(byteLimit), 'approve')).status, 'approved');
+  assert.equal((await act(await reviewText('x'.repeat(300)), 'approve')).status, 'approved');
 });

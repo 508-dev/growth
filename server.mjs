@@ -2,10 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { sendBufferDraft } from './buffer.mjs';
+import { countText, sendBufferDraft } from './buffer.mjs';
+import { createCatalog } from './catalog.mjs';
 
-const channels = new Set(['instagram', 'threads', 'facebook_page', 'linkedin', 'facebook_group', 'reddit', 'email']);
-const bufferChannels = ['threads', 'linkedin'];
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -97,7 +96,7 @@ function expired(row, now) {
   return row.expiresAt !== null && row.expiresAt <= now;
 }
 
-function actions(row, user, brand, now) {
+function actions(row, user, channel, now) {
   const owner = user.role === 'owner';
   if (user.role === 'agent') return [];
   if (row.status === 'uncertain') return owner ? ['resolve'] : [];
@@ -108,11 +107,11 @@ function actions(row, user, brand, now) {
   if (row.status === 'draft') result.push('submit');
   if (!owner) return result;
   if (row.status === 'review') result.push('approve', 'request_changes');
-  if (row.status === 'approved' || row.status === 'scheduled') result.push('schedule');
-  if (row.status === 'scheduled') {
-    result.push('handoff');
-    if (process.env.BUFFER_TOKEN && bufferChannels.includes(row.channel) && brand.buffer?.[row.channel]) result.push('buffer');
+  if (row.status === 'approved' || row.status === 'scheduled') {
+    result.push('schedule');
+    if (channel?.canBuffer && !channel.archived) result.push('buffer');
   }
+  if (row.status === 'scheduled') result.push('handoff');
   return result;
 }
 
@@ -125,7 +124,7 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer = sendBufferDraft }) {
+export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
   const formatters = new Map(config.brands.map(brand => [brand.id, new Intl.DateTimeFormat('en', {
     timeZone: brand.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
   })]));
@@ -151,8 +150,10 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     'INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)',
   ).run(id, action, actor, at);
 
+  let catalog;
   try {
     initialize(db);
+    catalog = createCatalog({ db, config, discover, HttpError });
     transaction(() => {
       const at = now();
       const recovered = sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
@@ -173,7 +174,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     return brand;
   }
 
-  function viewDraft(row, user, at) {
+  function viewDraft(row, user, at, channels = catalog.channels(row.brandId)) {
     const { expiresAt, ...draft } = row;
     const brand = brandFor(user, draft.brandId);
     const isExpired = expired({ expiresAt }, at);
@@ -181,7 +182,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
       ...draft,
       expired: isExpired,
       due: !isExpired && draft.status === 'scheduled' && draft.scheduledAt <= at,
-      allowedActions: actions(row, user, brand, at),
+      allowedActions: actions(row, user, channels.find(channel => channel.id === row.channel), at),
       scheduledDate: draft.scheduledAt ? localDate(formatters.get(brand.id), draft.scheduledAt) : null,
     };
   }
@@ -190,8 +191,9 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     const at = now();
     const brandIds = user.brands.map(brand => brand.id);
     const placeholders = brandIds.map(() => '?').join(',') || 'NULL';
+    const channelsByBrand = new Map(brandIds.map(id => [id, catalog.channels(id)]));
     const drafts = sql(`${joinedDrafts} WHERE i.brandId IN (${placeholders})
-      ORDER BY d.updatedAt DESC, d.rowid DESC`).all(...brandIds).map(row => viewDraft(row, user, at));
+      ORDER BY d.updatedAt DESC, d.rowid DESC`).all(...brandIds).map(row => viewDraft(row, user, at, channelsByBrand.get(row.brandId)));
     const gaps = [];
     const counts = user.brands.map(brand => {
       const rows = drafts.filter(draft => draft.brandId === brand.id);
@@ -227,10 +229,18 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
       )
       SELECT draftId, action, actor, at FROM ranked WHERE rank <= 50 ORDER BY id DESC
     `).all(...brandIds);
-    const brands = user.brands.map(({ id, name, timezone, buffer, overview }) => ({
-      id, name, timezone, overview: overview !== false, bufferChannels: process.env.BUFFER_TOKEN ? bufferChannels.filter(channel => buffer?.[channel]) : [],
-    }));
-    return { ...base, user: { name: user.name, role: user.role }, brands, ideas, drafts, activity, gaps };
+    const brands = user.brands.map(({ id, name, timezone, overview }) => {
+      const channels = channelsByBrand.get(id);
+      return {
+        id, name, timezone, overview: overview !== false, channels,
+        bufferChannels: channels.filter(channel => channel.canBuffer && !channel.archived).map(channel => channel.id),
+      };
+    });
+    const accounts = user.role === 'owner' ? { accounts: catalog.accounts() } : {};
+    return {
+      ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
+      ...accounts, ideas, drafts, activity, gaps,
+    };
   }
 
   function createIdea(user, body) {
@@ -262,7 +272,8 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
       brandFor(user, idea.brandId);
       const at = now();
       if (expired(idea, at)) throw new HttpError(409, 'expired', 'This idea has expired.');
-      if (!channels.has(body.channel)) invalid('Invalid channel.');
+      const channel = catalog.channels(idea.brandId).find(channel => channel.id === body.channel);
+      if (!channel || channel.archived) invalid('Invalid or archived channel.');
       const text = string(body.text, 'text', 8000);
       const id = randomUUID();
       sql(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
@@ -281,16 +292,31 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     return { draft: viewDraft(getDraft(row.id), user, at) };
   }
 
+  function enforceTextLimit(channel, text) {
+    if (!channel) invalid('Invalid channel.');
+    if (channel.limit !== null && countText(text, channel.unit) > channel.limit) {
+      throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.limit} ${channel.unit}.`);
+    }
+    if (channel.maxBytes != null && countText(text, 'bytes') > channel.maxBytes) {
+      throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.maxBytes} bytes.`);
+    }
+  }
+
+  function beforeBuffer(row) {
+    return row.scheduledAt === null ? 'approved' : 'scheduled';
+  }
+
   async function changeDraft(user, id, action, body) {
     let delivery;
     const result = transaction(() => {
       const row = getDraft(id);
       if (!row) missing();
-      const brand = brandFor(user, row.brandId);
+      brandFor(user, row.brandId);
+      const channel = catalog.channels(row.brandId).find(channel => channel.id === row.channel);
       const at = now();
       if (!Number.isSafeInteger(body.version) || body.version < 1) invalid('Invalid version.');
       if (row.version !== body.version) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
-      if (!actions(row, user, brand, at).includes(action)) {
+      if (!actions(row, user, channel, at).includes(action)) {
         throw new HttpError(403, 'action_forbidden', 'This action is unavailable for this draft.');
       }
 
@@ -305,6 +331,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
           row.note = null;
           break;
         case 'approve':
+          enforceTextLimit(channel, row.text);
           row.status = 'approved';
           break;
         case 'request_changes':
@@ -326,12 +353,16 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
           break;
         case 'resolve':
           if (typeof body.found !== 'boolean') invalid('Invalid found value.');
-          row.status = body.found ? 'buffer_draft' : 'scheduled';
+          row.status = body.found ? 'buffer_draft' : beforeBuffer(row);
           break;
-        case 'buffer':
+        case 'buffer': {
+          enforceTextLimit(channel, row.text);
+          const destination = catalog.delivery(row.brandId, row.channel);
+          if (!destination) throw new HttpError(403, 'action_forbidden', 'Buffer is unavailable for this draft.');
+          delivery = { ...destination, text: row.text };
           row.status = 'sending';
-          delivery = { channelId: brand.buffer[row.channel], text: row.text };
           break;
+        }
       }
       const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
       return save(row, user, at, auditAction);
@@ -340,7 +371,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
 
     let outcome;
     try {
-      outcome = await sendBuffer({ ...delivery, token: process.env.BUFFER_TOKEN });
+      outcome = await sendBuffer(delivery);
     } catch {
       outcome = { status: 'uncertain' };
     }
@@ -350,19 +381,20 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
       if (row.status !== 'sending' || row.version !== result.draft.version) {
         throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
       }
+      const rejected = outcome?.status === 'rejected';
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';
         row.bufferId = outcome.id;
       } else {
-        row.status = outcome?.status === 'rejected' ? 'scheduled' : 'uncertain';
+        row.status = rejected ? beforeBuffer(row) : 'uncertain';
       }
-      const auditAction = row.status === 'scheduled' ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
+      const auditAction = rejected ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
       const saved = save(row, user, now(), auditAction);
       if (row.status === 'buffer_draft') return saved;
 
       // The adapter returns fixed user-facing messages for these outcomes.
       const adapterMessage = ['rejected', 'uncertain'].includes(outcome?.status) ? outcome.message : null;
-      const fallback = row.status === 'scheduled'
+      const fallback = rejected
         ? 'Buffer rejected the draft. Check the channel settings and draft text.'
         : 'Buffer did not confirm the draft outcome. Check Buffer before retrying.';
       return { ...saved, message: adapterMessage || fallback };
@@ -394,6 +426,10 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     if (user.role === 'reader') throw new HttpError(403, 'forbidden', 'This token can access the summary only.');
     if (request.method === 'GET' && path === '/api/v1/state') return snapshot(user, false);
     if (request.method !== 'POST') missing();
+    if (/^\/api\/v1\/(?:accounts|channels)(?:\/|$)/.test(path)) {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Catalog management requires an owner.');
+      return catalog.handle(path, await readJson(request));
+    }
     if (path === '/api/v1/ideas') {
       const result = createIdea(user, await readJson(request));
       response.statusCode = result.duplicate ? 200 : 201;
