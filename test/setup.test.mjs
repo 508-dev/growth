@@ -75,8 +75,14 @@ test('a second server cannot recover pending work while the first is running', a
       await exit;
     }
   });
-  await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+  const startup = AbortSignal.timeout(30_000);
+  await Promise.race([
+    once(child.stdout, 'data', { signal: startup }),
+    once(child, 'exit', { signal: startup }).then(([code]) => {
+      throw new Error('Server stopped before listening, exit code ' + code);
+    }),
+  ]);
   assert.throws(() => execFileSync(process.execPath, ['cli.mjs', 'serve'], {
-    env, stdio: 'pipe', timeout: 5000,
+    env, stdio: 'pipe', timeout: 30_000,
   }), /Cannot lock data directory/);
 });

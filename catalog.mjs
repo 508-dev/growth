@@ -46,13 +46,23 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
     return account;
   }
 
+  function mappedBufferTargets() {
+    const rows = sql(`SELECT d.targetId FROM destinations d JOIN accounts a ON a.id=d.accountId
+      WHERE a.provider='buffer' AND d.archived=0`).all();
+    const legacy = config.brands.flatMap(b => Object.values(b.buffer ?? {}));
+    return new Set([...legacy, ...rows.map(d => d.targetId)]);
+  }
+
   function accounts() {
+    const assigned = mappedBufferTargets();
     return sql(`SELECT a.*, (SELECT count(*) FROM destinations d
       WHERE d.accountId=a.id AND d.archived=0) AS count FROM accounts a ORDER BY a.rowid`).all()
       .map(row => ({
         ...row, archived: !!row.archived, env: variable(row),
         ready: !row.archived && !!process.env[variable(row)]?.trim(),
-        targets: JSON.parse(row.targets),
+        targets: JSON.parse(row.targets).map(t => ({
+          ...t, assigned: row.provider === 'buffer' && assigned.has(t.id),
+        })),
       }));
   }
 
@@ -90,7 +100,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       FROM destinations d LEFT JOIN accounts a ON d.accountId=a.id
       WHERE d.brandId=? ORDER BY d.rowid`).all(brandId);
     for (const row of rows) {
-      const { limit, unit } = byNetwork.get(row.network);
+      const { limit, unit, maxBytes } = byNetwork.get(row.network);
       if (!row.archived && row.provider === 'buffer' && !targets.has(row.accountId)) {
         const list = JSON.parse(getAccount(row.accountId).targets);
         targets.set(row.accountId, new Map(list.map(t => [t.id, t.network])));
@@ -99,7 +109,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
         !!process.env[variable({provider: row.provider, id: row.accountId})]?.trim() &&
         targets.get(row.accountId).get(row.targetId) === row.network;
       result.push({
-        id: row.id, name: row.name, network: row.network, limit: row.maxLength ?? limit, unit,
+        id: row.id, name: row.name, network: row.network, maxBytes, limit: row.maxLength ?? limit, unit,
         provider: row.provider ?? 'manual', accountName: row.accountName, targetName: row.targetName,
         archived: !!row.archived, canBuffer,
       });
@@ -111,7 +121,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
     const channel = channels(brandId).find(c => c.id === id);
     if (!channel?.canBuffer) return null;
     if (builtins.includes(id)) {
-      return { token: process.env.BUFFER_TOKEN, channelId: findBrand(brandId).buffer[id], network: id };
+      return { token: process.env.BUFFER_TOKEN.trim(), channelId: findBrand(brandId).buffer[id], network: id };
     }
     const row = sql('SELECT * FROM destinations WHERE brandId=? AND id=? AND archived=0').get(brandId, id);
     const account = getAccount(row.accountId);
@@ -138,9 +148,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       targetName = target.name;
       if (account.provider === 'buffer') {
         if (!spec.buffer || target.network !== network) invalid('Choose the matching Buffer network.');
-        if (config.brands.some(b => Object.values(b.buffer ?? {}).includes(targetId)) ||
-            sql(`SELECT 1 FROM destinations d JOIN accounts a ON a.id=d.accountId
-              WHERE a.provider='buffer' AND d.targetId=? AND d.archived=0`).get(targetId)) {
+        if (mappedBufferTargets().has(targetId)) {
           conflict('This Buffer channel is already assigned.');
         }
         if (account.plan === 'free' &&

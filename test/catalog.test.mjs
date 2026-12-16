@@ -81,6 +81,7 @@ test('owner manages unlimited named destinations without changing scoped API acc
     ...custom, accountId: 'metrics', targetId: '42', name: 'Studio notes',
   });
   assert.equal(channel.provider, 'metricool');
+  assert.equal(channel.targetName, 'Studio');
   assert.equal(channel.canBuffer, false);
   const owner = await api('state');
   assert.equal(owner.brands[0].channels.length, 20);
@@ -108,6 +109,7 @@ test('Buffer quotas span brands per account, bindings persist and approval gates
     accountId: 'other-team', targetId: 'other-team3' }, 400);
   await restart();
   const state = await api('state');
+  assert.deepEqual(state.accounts[0].targets.map(t => t.assigned), [true, true, true, false]);
   assert.deepEqual(state.accounts.map(a => a.count), [3, 4]);
   assert.ok(!JSON.stringify(state).includes('mock-other-team'));
   const { idea } = await api('ideas', { brandId: 'tide', title: 'A harbour' }, 201);
