@@ -9,7 +9,7 @@ const input = {
 };
 const success = { data: { createPost: { __typename: 'PostActionSuccess', post: { id: 'draft-1' } } } };
 
-test('sends one draft-only GraphQL mutation with variables and redirects disabled', async () => {
+test('sends one text-only draft mutation with an empty assets list, approval disabled, and no redirects', async () => {
   const requests = [];
   const outcome = await sendBufferDraft({
     ...input,
@@ -56,6 +56,9 @@ const outcomes = [
   })],
   ['GraphQL errors alongside data', 'uncertain', () => Response.json({
     ...success, errors: [{ message: input.token }],
+  })],
+  ['top-level GraphQL validation code', 'uncertain', () => Response.json({
+    errors: [{ message: input.token, extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }],
   })],
   ['typed mutation error', 'rejected', () => Response.json({
     data: { createPost: { __typename: 'InvalidInputError', message: input.token } },

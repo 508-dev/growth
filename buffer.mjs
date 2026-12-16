@@ -48,6 +48,8 @@ export async function sendBufferDraft({ token, channelId, text, fetchImpl = glob
             schedulingType: 'automatic',
             mode: 'addToQueue',
             saveToDraft: true,
+            // The schema declares [AssetInput!]! and Boolean!, even though the draft example omits both.
+            // https://developers.buffer.com/types/CreatePostInput.html
             assets: [],
             needsApproval: false,
           },
