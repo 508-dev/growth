@@ -69,7 +69,7 @@ function postgresRow(row, fields) {
   ]));
 }
 
-function serialize(query, shutDown, begin) {
+function serialize(query, shutDown, begin, onClosing) {
   const context = new AsyncLocalStorage();
   let tail = Promise.resolve();
   let closing;
@@ -114,17 +114,28 @@ function serialize(query, shutDown, begin) {
     },
     async close() {
       if (context.getStore()) throw new Error('Cannot close the database from a transaction.');
-      closing ??= enqueue(shutDown);
+      if (!closing) {
+        onClosing?.();
+        closing = enqueue(shutDown);
+      }
       return closing;
     },
   };
 }
 
-async function connectPostgres(databaseUrl) {
+async function connectPostgres(databaseUrl, onDisconnect) {
   const { Client } = (await import('pg')).default;
-  const client = new Client({ connectionString: databaseUrl });
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 10_000 });
   let failed = false;
-  const markFailed = () => { failed = true; };
+  let ready = false;
+  const markFailed = () => {
+    if (failed) return;
+    failed = true;
+    if (ready && onDisconnect) {
+      // Recovery belongs to the caller. Its callback must not escape a socket event.
+      void Promise.resolve().then(() => onDisconnect()).catch(() => {});
+    }
+  };
   client.on('error', markFailed);
   client.on('end', markFailed);
   try {
@@ -135,14 +146,21 @@ async function connectPostgres(databaseUrl) {
     await client.end().catch(() => {});
     throw new Error('Could not acquire the Postbox PostgreSQL session.', { cause: error });
   }
-  return serialize(async (method, sql, params) => {
+  const db = serialize(async (method, sql, params) => {
     if (failed) throw new Error('Postbox PostgreSQL session was lost.');
     const result = await client.query(postgresSql(sql), params);
     if (failed) throw new Error('Postbox PostgreSQL session was lost.');
     if (method === 'get') return postgresRow(result.rows[0], result.fields);
     if (method === 'all') return result.rows.map(row => postgresRow(row, result.fields));
     if (method === 'run') return { changes: result.rowCount };
-  }, () => client.end(), 'BEGIN');
+  }, () => client.end(), 'BEGIN', () => { ready = false; });
+  return {
+    db,
+    markReady() {
+      if (failed) throw new Error('Postbox PostgreSQL session was lost during startup.');
+      ready = true;
+    },
+  };
 }
 
 function connectSqlite(dbPath) {
@@ -160,9 +178,11 @@ function connectSqlite(dbPath) {
   }, () => sqlite.close(), 'BEGIN IMMEDIATE');
 }
 
-export async function openDatabase({ dbPath, databaseUrl, instanceId }) {
+export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconnect }) {
   if (typeof instanceId !== 'string' || !instanceId.trim()) throw new Error('A Postbox instanceId is required.');
-  const db = databaseUrl ? await connectPostgres(databaseUrl) : connectSqlite(dbPath);
+  const { db, markReady } = databaseUrl
+    ? await connectPostgres(databaseUrl, onDisconnect)
+    : { db: connectSqlite(dbPath) };
   try {
     await db.transaction(async () => {
       await db.exec(schema(Boolean(databaseUrl)));
@@ -173,6 +193,7 @@ export async function openDatabase({ dbPath, databaseUrl, instanceId }) {
         throw new Error('Postbox database belongs to a different instance.');
       }
     });
+    markReady?.();
     return db;
   } catch (error) {
     await db.close().catch(() => {});

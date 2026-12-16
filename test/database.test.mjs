@@ -59,6 +59,7 @@ test('SQLite serializes transactions, rolls back, and binds a database to an ins
 
 test('PostgreSQL imports SQLite offline, preserves ordering and enforces session ownership', {
   skip: !databaseUrl && 'requires a blank ephemeral POSTBOX_TEST_DATABASE_URL',
+  timeout: 30_000,
 }, async t => {
   const dbPath = await sourcePath(t);
   const sqlite = await openDatabase({ dbPath, instanceId });
@@ -68,15 +69,37 @@ test('PostgreSQL imports SQLite offline, preserves ordering and enforces session
     await sqlite.close();
   }
   await importSqlite({ dbPath, databaseUrl, instanceId });
-  const db = await openDatabase({ databaseUrl, instanceId });
+  let disconnects = 0;
+  const onDisconnect = () => { disconnects += 1; };
+  const db = await openDatabase({ databaseUrl, instanceId, onDisconnect });
   t.after(() => db.close());
-  await assert.rejects(openDatabase({ databaseUrl, instanceId }), /session/);
+  await assert.rejects(openDatabase({ databaseUrl, instanceId, onDisconnect }), /session/);
   await verifyQueries(db);
   const result = await db.prepare('INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)')
     .run('draft-1', 'update', 'Example', '2026-01-01');
   assert.deepEqual(result, { changes: 1 });
   assert.deepEqual((await db.prepare('SELECT id FROM activity ORDER BY id').all()).map(row => row.id), [15, 16]);
   await db.close();
-  await assert.rejects(openDatabase({ databaseUrl, instanceId: 'different' }), /different instance/);
+  await assert.rejects(openDatabase({ databaseUrl, instanceId: 'different', onDisconnect }), /different instance/);
   await assert.rejects(importSqlite({ dbPath, databaseUrl, instanceId }), /must be empty/);
+  assert.equal(disconnects, 0);
+
+  let notify;
+  const disconnected = new Promise(resolve => { notify = resolve; });
+  const interrupted = await openDatabase({
+    databaseUrl, instanceId,
+    onDisconnect() {
+      onDisconnect();
+      notify();
+    },
+  });
+  t.after(() => interrupted.close());
+  // Terminate only this test's own PostgreSQL session.
+  await assert.rejects(interrupted.exec('SELECT pg_terminate_backend(pg_backend_pid())'));
+  await disconnected;
+  await assert.rejects(interrupted.exec('SELECT 1'), /session was lost/);
+  await interrupted.close();
+  assert.equal(disconnects, 1);
+  const recovered = await openDatabase({ databaseUrl, instanceId });
+  await recovered.close();
 });
