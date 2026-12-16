@@ -15,6 +15,7 @@ test('the demo and a scoped collaborator survive a database reopen', async t => 
   const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
     env: { GROWTH_DATA: data }, stdio: 'pipe',
   });
+  assert.throws(() => run('init', 'press', 'Small Press', 'Unknown/Zone'), /Invalid brand timezone/);
   run('init', '--demo');
   assert.throws(() => run('init', '--demo'));
   run('add', 'copydesk', 'editor', 'fern');
@@ -50,6 +51,10 @@ test('reject missing or ambiguous user scopes, brands and provider mappings', ()
   assert.throws(() => provision(structuredClone(config), 'writer', 'agent', []));
   assert.throws(() => provision(structuredClone(config), 'writer', 'agent', ['absent']));
   assert.throws(() => provision(structuredClone(config), '../file', 'editor', ['fern']));
+  config.brands[0].overview = 'false';
+  assert.throws(() => validate(config), /overview/);
+  config.brands[0].overview = false;
+  validate(config);
   config.brands[0].buffer = config.brands[1].buffer = { threads: 'same' };
   assert.throws(() => validate(config), /target/);
   config.brands[0].timezone = 'Nowhere';

@@ -29,6 +29,7 @@ export function validate(config) {
   const channels = new Set();
   for (const brand of config.brands) {
     check(slug(brand.id) && !ids.has(brand.id) && label(brand.name), 'Invalid or duplicate brand');
+    check(brand.overview === undefined || typeof brand.overview === 'boolean', 'Invalid overview flag');
     ids.add(brand.id);
     check(label(brand.timezone), 'Missing brand timezone');
     try {
