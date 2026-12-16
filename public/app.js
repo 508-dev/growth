@@ -21,11 +21,21 @@ const labels = {
   buffer: 'Send to Buffer drafts', resolve: 'Resolve Buffer handoff', archive: 'Archive',
 };
 
+const historyLabels = {
+  create: 'Created draft', edit: 'Edited copy', submit: 'Submitted for review',
+  approve: 'Approved', request_changes: 'Requested changes', schedule: 'Set schedule',
+  handoff: 'Confirmed manual handoff', buffer: 'Requested Buffer draft',
+  buffer_draft: 'Saved to Buffer drafts', buffer_rejected: 'Buffer rejected draft',
+  buffer_uncertain: 'Buffer outcome unconfirmed', resolve: 'Recorded Buffer outcome', archive: 'Archived',
+};
+
 let token = '';
 let state;
 let panel;
 let writing = false;
-let reading = false;
+let reading = 0;
+let sessionVersion = 0;
+let backgroundReading = false;
 
 function node(tag, value, className) {
   const item = document.createElement(tag);
@@ -59,21 +69,45 @@ async function api(path, payload) {
 }
 
 async function refresh(updatePanel = true) {
-  if (reading) return;
-  const session = token;
-  reading = true;
+  const session = ++sessionVersion;
+  reading++;
   try {
     const next = await api('/state');
-    if (session !== token) return;
+    if (session !== sessionVersion) return;
     state = next;
     render();
     if (updatePanel && panel?.type === 'draft') renderDraftContext(panel.id);
   } finally {
-    reading = false;
+    reading--;
   }
 }
 
+function canRefreshReminders() {
+  return token && state && !document.hidden && !get('workspace').hidden &&
+    !get('drawer').open && !writing && !reading &&
+    !document.activeElement?.closest('#agenda, #ideas, #queue, #reminders');
+}
+
+setInterval(async () => {
+  if (!canRefreshReminders() || backgroundReading) return;
+  const session = sessionVersion;
+  backgroundReading = true;
+  try {
+    const next = await api('/state');
+    if (session !== sessionVersion || !canRefreshReminders()) return;
+    if (JSON.stringify({ ...state, now: next.now }) === JSON.stringify(next)) return;
+    state = next;
+    render();
+  } catch {
+    // Leave the current workspace intact during a transient network outage.
+  } finally {
+    backgroundReading = false;
+  }
+}, 60000);
+
 function options(select, entries, value) {
+  const current = Array.from(select.options, (option) => [option.value, option.textContent]);
+  if (JSON.stringify(entries) === JSON.stringify(current)) return;
   select.replaceChildren(...entries.map(([id, name]) => {
     const option = node('option', name);
     option.value = id;
@@ -86,6 +120,24 @@ function brandFor(id) {
   return state.brands.find((brand) => brand.id === id);
 }
 
+function brandTone(brand) {
+  if (brand.id === 'tide') return 'blue';
+  if (brand.id === 'fern') return 'green';
+  const tones = ['plum', 'ochre', 'green', 'blue'];
+  let hash = 0;
+  for (const character of brand.id) hash = ((hash * 31) + character.codePointAt(0)) >>> 0;
+  return tones[hash % tones.length];
+}
+
+function brandIdentity(brand, detail) {
+  const identity = node('span', null, 'brand-identity subtle');
+  const initial = Array.from(brand.name.trim())[0]?.toUpperCase() || '•';
+  const glyph = node('span', initial, 'brand-glyph tone-' + brandTone(brand));
+  glyph.setAttribute('aria-hidden', 'true');
+  identity.append(glyph, node('span', brand.name + (detail ? ' · ' + detail : '')));
+  return identity;
+}
+
 function localDate(time, timezone) {
   const parts = new Intl.DateTimeFormat('en', {
     timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -94,9 +146,9 @@ function localDate(time, timezone) {
   return [values.year, values.month, values.day].join('-');
 }
 
-function displayTime(time, timezone) {
+function displayTime(time, timezone, showDate = true) {
   return new Intl.DateTimeFormat(undefined, {
-    timeZone: timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    timeZone: timezone, ...(showDate ? { month: 'short', day: 'numeric' } : {}), hour: 'numeric', minute: '2-digit',
     timeZoneName: 'short',
   }).format(new Date(time));
 }
@@ -144,14 +196,19 @@ function renderAgenda(brands, drafts) {
       const slots = datedDrafts.filter((draft) => draft.brandId === brand.id && draft.scheduledDate === date)
         .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
       for (const draft of slots) {
-        const slot = button(draftTitle(draft), () => openDraft(draft.id), 'slot');
-        slot.append(node('span', brand.name + ' · ' + channels[draft.channel][0], 'slot-meta subtle'),
-          node('span', displayTime(draft.scheduledAt, brand.timezone), 'slot-meta subtle'));
-        if (draft.due) slot.append(badge('Due', 'attention'));
+        const slot = button('', () => openDraft(draft.id), 'slot tone-' + brandTone(brand));
+        slot.append(brandIdentity(brand), node('span', draftTitle(draft), 'slot-title'),
+          node('span', channels[draft.channel][0], 'slot-meta subtle'),
+          node('span', displayTime(draft.scheduledAt, brand.timezone, false), 'slot-meta subtle'),
+          draft.due ? badge('Due', 'attention') : badge(statuses[draft.status], draft.status));
         day.append(slot);
       }
       if (state.gaps.some((gap) => gap.brandId === brand.id && gap.date === date)) {
-        day.append(node('p', brand.name + ' · Gap', 'gap'));
+        const gap = button('', () => openNewIdea(brand.id), 'gap tone-' + brandTone(brand));
+        gap.setAttribute('aria-label', 'New idea for ' + brand.name + ', gap on ' +
+          dateLabel(date, { weekday: 'long', month: 'long', day: 'numeric' }));
+        gap.append(brandIdentity(brand), node('span', '+ Add idea', 'gap-action'));
+        day.append(gap);
       }
     }
     agenda.append(day);
@@ -164,16 +221,29 @@ function render() {
   const visible = (id) => !filter.value || id === filter.value;
   const ideas = state.ideas.filter(({ brandId }) => visible(brandId));
   const drafts = state.drafts.filter(({ brandId }) => visible(brandId));
-  const due = drafts.filter((draft) => draft.due && !draft.expired).length;
-  const review = drafts.filter((draft) => draft.status === 'review' && !draft.expired).length;
-  get('identity').textContent = state.user.name + ' · ' + state.user.role;
+  const due = drafts.filter((draft) => draft.due && !draft.expired);
+  const review = drafts.filter((draft) => draft.status === 'review' && !draft.expired);
+  const reminders = get('reminders');
+  reminders.replaceChildren();
+  reminders.hidden = !due.length && !review.length;
+  for (const [items, label, className] of [[due, 'Due for handoff', 'due-reminder'], [review, 'In review', 'review-reminder']]) {
+    if (!items.length) continue;
+    const link = button(items.length + ' ' + label.toLowerCase() + ' →', () => {
+      const target = get('queue').querySelectorAll('.card');
+      const match = Array.from(target).find((card) => card.dataset.draftId === items[0].id);
+      match?.focus();
+    }, className);
+    reminders.append(link);
+  }
+  const { name, role } = state.user;
+  get('identity').textContent = name.trim().toLowerCase() === role ? name : name + ' · ' + role;
   get('new-idea').disabled = !state.brands.length;
   get('idea-count').textContent = ideas.length;
-  get('draft-count').textContent = [drafts.length + ' total', due && due + ' due', review && review + ' in review'].filter(Boolean).join(' · ');
+  get('draft-count').textContent = drafts.length + ' total';
   renderAgenda(state.brands.filter(({ id }) => visible(id)), drafts);
   get('ideas').replaceChildren(...ideas.map((idea) => {
     const card = button('', () => openIdea(idea.id), 'card');
-    card.append(node('span', idea.title, 'card-title'), node('span', brandFor(idea.brandId).name + (idea.source ? ' · ' + idea.source : ''), 'subtle'));
+    card.append(node('span', idea.title, 'card-title'), brandIdentity(brandFor(idea.brandId), idea.source));
     if (idea.expired) card.append(badge('Expired', 'attention'));
     return card;
   }));
@@ -183,7 +253,10 @@ function render() {
     const meta = node('span', null, 'meta');
     meta.append(badge(statuses[draft.status], draft.status));
     if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
-    card.append(node('span', draftTitle(draft), 'card-title'), node('span', brandFor(draft.brandId).name + ' · ' + channels[draft.channel][0], 'subtle'), meta);
+    card.dataset.draftId = draft.id;
+    const copy = node('span', null, 'card-copy');
+    copy.append(node('span', draftTitle(draft), 'card-title'), brandIdentity(brandFor(draft.brandId), channels[draft.channel][0]));
+    card.append(copy, meta);
     return card;
   }));
   if (!ideas.length) get('ideas').append(node('p', 'No ideas in this view.', 'empty'));
@@ -227,8 +300,9 @@ function makeForm(label, submit) {
 }
 
 async function write(path, payload, onSuccess) {
-  if (writing || reading) return;
+  if (writing) return;
   writing = true;
+  sessionVersion++;
   const dialog = get('drawer');
   const controls = [...dialog.querySelectorAll('button')].filter((control) => !control.disabled);
   for (const control of controls) control.disabled = true;
@@ -246,13 +320,16 @@ async function write(path, payload, onSuccess) {
       }
       return;
     }
+    const rejected = path.endsWith('/buffer') && result.draft?.status === 'scheduled';
+    const rejection = 'Buffer rejected this draft. It remains scheduled for handoff.';
     try {
       await refresh(false);
       onSuccess(result);
       notice('');
+      if (rejected) get('drawer-error').textContent = rejection;
     } catch {
       dialog.close();
-      notice('Saved. Refresh to load the latest workspace.');
+      notice(rejected ? rejection + ' Refresh to load the latest workspace.' : 'Saved. Refresh to load the latest workspace.');
     }
   } finally {
     writing = false;
@@ -260,13 +337,13 @@ async function write(path, payload, onSuccess) {
   }
 }
 
-function openNewIdea() {
+function openNewIdea(brandId = get('brand-filter').value) {
   showPanel('new-idea', null, 'New idea');
   const { form, finish } = makeForm('Save idea', () => {
     write('/ideas', { brandId: brand.value, title: title.value.trim(), body: body.value }, ({ idea }) => openIdea(idea.id));
   });
   const brand = field(form, 'idea-brand', 'Brand', node('select'));
-  options(brand, state.brands.map(({ id, name }) => [id, name]), get('brand-filter').value);
+  options(brand, state.brands.map(({ id, name }) => [id, name]), brandId);
   const title = textField(form, 'idea-title', 'Title', 160);
   const body = textField(form, 'idea-body', 'Brief (optional)', 8000, { multiline: true, required: false });
   finish();
@@ -277,7 +354,7 @@ function openIdea(id) {
   const idea = state.ideas.find((item) => item.id === id);
   showPanel('idea', id, idea.title);
   const context = get('drawer-object');
-  context.append(node('p', brandFor(idea.brandId).name, 'subtle'));
+  context.append(brandIdentity(brandFor(idea.brandId)));
   if (idea.body) context.append(node('p', idea.body, 'prose'));
   if (idea.expiresAt) context.append(node('p', (idea.expired ? 'Expired ' : 'Expires ') + displayTime(idea.expiresAt, brandFor(idea.brandId).timezone), 'subtle'));
   if (idea.expired) return;
@@ -305,7 +382,7 @@ function renderDraftContext(id) {
   }
   const brand = brandFor(draft.brandId);
   const meta = node('div', null, 'meta');
-  meta.append(node('span', brand.name + ' · ' + channels[draft.channel][0], 'subtle'), badge(statuses[draft.status], draft.status));
+  meta.append(brandIdentity(brand, channels[draft.channel][0]), badge(statuses[draft.status], draft.status));
   if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
   target.append(meta, node('p', draft.text, 'prose'));
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
@@ -334,7 +411,7 @@ function renderDraftContext(id) {
     const details = node('details', null, 'history');
     const list = node('ul', null, 'subtle');
     for (const item of history) {
-      list.append(node('li', (labels[item.action] || item.action.replaceAll('_', ' ')) + ' · ' + item.actor + ' · ' + displayTime(item.at, brand.timezone)));
+      list.append(node('li', (historyLabels[item.action] || item.action.replaceAll('_', ' ')) + ' · ' + item.actor + ' · ' + displayTime(item.at, brand.timezone)));
     }
     details.append(node('summary', 'Activity'), list);
     target.append(details);
@@ -432,6 +509,7 @@ get('signin-form').addEventListener('submit', async (event) => {
 
 get('sign-out').addEventListener('click', () => {
   token = '';
+  sessionVersion++;
   state = undefined;
   panel = undefined;
   get('drawer').close();
@@ -439,7 +517,7 @@ get('sign-out').addEventListener('click', () => {
   get('drawer-form').replaceChildren();
   get('drawer-error').textContent = '';
   get('drawer-title').textContent = '';
-  for (const id of ['agenda', 'ideas', 'queue', 'brand-filter', 'identity', 'week-range', 'idea-count', 'draft-count']) {
+  for (const id of ['agenda', 'ideas', 'queue', 'brand-filter', 'identity', 'week-range', 'idea-count', 'draft-count', 'reminders']) {
     get(id).replaceChildren();
   }
   notice('');
@@ -450,7 +528,7 @@ get('sign-out').addEventListener('click', () => {
 });
 
 get('brand-filter').addEventListener('change', render);
-get('new-idea').addEventListener('click', openNewIdea);
+get('new-idea').addEventListener('click', () => openNewIdea());
 get('refresh').addEventListener('click', async () => {
   if (writing || reading) return;
   try {
