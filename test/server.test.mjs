@@ -329,7 +329,9 @@ test('enforces channel limits on approval and send while allowing drafts over th
   const item = await idea();
   const state = await api('state');
   const channel = state.brands[0].channels.find(channel => channel.id === 'threads');
-  const overLimit = 'x'.repeat(channel.limit - 2) + 'é ';
+  assert.equal(channel.unit, 'UTF-16 units');
+  assert.equal(state.brands[1].channels.find(c => c.id === 'threads').unit, 'bytes');
+  const overLimit = 'x'.repeat(channel.limit - 2) + '💡 ';
   const { draft: created } = await api('drafts', {
     status: 201, body: { ideaId: item.id, channel: channel.id, text: overLimit },
   });
@@ -425,4 +427,39 @@ test('applies both the Bluesky grapheme and UTF-8 byte caps', async t => {
 
   assert.equal((await act(await reviewText(byteLimit), 'approve')).status, 'approved');
   assert.equal((await act(await reviewText('x'.repeat(300)), 'approve')).status, 'approved');
+});
+
+test('weighted links determine approval and Buffer eligibility without altering the submitted text', async t => {
+  useTestToken(t, 'GROWTH_BUFFER_LINKS', 'mock-profile');
+  const deliveries = [];
+  const targets = ['linkedin', 'bluesky'].map(network => ({ id: network, network, name: network }));
+  const { api, idea, act } = await fixture(t, async request => {
+    deliveries.push(request.text);
+    return { status: 'success', id: 'saved' };
+  }, async () => targets);
+  await api('accounts', { body: {
+    id: 'links', name: 'Press desk', provider: 'buffer', plan: 'free', remoteId: 'link-org',
+  } });
+  await api('accounts/links/discover', { body: {} });
+  const item = await idea();
+  for (const { network } of targets) {
+    const { channel } = await api('channels', { body: {
+      brandId: 'tide', name: 'Desk ' + network, network, accountId: 'links', targetId: network, limit: 50,
+    } });
+    const url = 'https://press.example/travel/guides/north-coast?lang=en';
+    const weight = network === 'linkedin' ? 24 : 'press.example'.length + 16;
+    const text = 'a'.repeat(49 - weight) + ' ' + url;
+    const review = async copy => {
+      const { draft } = await api('drafts', { status: 201, body: {
+        ideaId: item.id, channel: channel.id, text: copy,
+      } });
+      return act(draft, 'submit');
+    };
+    const tooLong = await review('!' + text);
+    assert.equal((await act(tooLong, 'approve', {}, { status: 400 })).code, 'channel_limit_exceeded');
+    const approved = await act(await review(text), 'approve');
+    assert.equal((await act(approved, 'buffer')).status, 'buffer_draft');
+    assert.equal(deliveries.at(-1), text);
+  }
+  assert.equal(deliveries.length, 2);
 });

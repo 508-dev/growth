@@ -113,14 +113,14 @@ test('Buffer quotas span brands per account, bindings persist and approval gates
   assert.deepEqual(state.accounts.map(a => a.count), [3, 4]);
   assert.ok(!JSON.stringify(state).includes('mock-other-team'));
   const { idea } = await api('ideas', { brandId: 'tide', title: 'A harbour' }, 201);
-  const post = { ideaId: idea.id, text: '港'.repeat(167), channel: channel.id };
+  const post = { ideaId: idea.id, text: '港'.repeat(501), channel: channel.id };
   const { draft } = await api('drafts', post, 201);
   const act = async (item, action, extra = {}, status = 200) =>
     (await api('drafts/' + item.id + '/' + action, { version: item.version, ...extra }, status)).draft;
   const review = await act(draft, 'submit');
   await act(review, 'approve', {}, 400);
   assert.equal(sent.length, 0);
-  const edited = await act(review, 'edit', { text: '港'.repeat(166) + 'ab' });
+  const edited = await act(review, 'edit', { text: '港'.repeat(498) + '💡' });
   const approved = await act(await act(edited, 'submit'), 'approve');
   assert.equal((await act(approved, 'buffer')).status, 'buffer_draft');
   assert.equal(sent.length, 1);

@@ -1,10 +1,8 @@
-'use strict';
+import { measureText } from './text-length.js';
 
 const get = (id) => document.getElementById(id);
 const overviewView = '@overview';
 const allBrandsView = '@all';
-const utf8 = new TextEncoder();
-const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const channelGuidance = {
   instagram: ['Instagram', 'Include the caption and any image, carousel or video notes.'],
   threads: ['Threads', 'Write the post as plain text.'],
@@ -94,8 +92,7 @@ async function refresh(updatePanel = true) {
 
 function canRefreshReminders() {
   return token && state && !document.hidden && !get('workspace').hidden &&
-    !get('drawer').open && !writing && !reading &&
-    !document.activeElement?.closest('#agenda, #ideas, #queue, #reminders, #overview-note');
+    !get('drawer').open && !writing && !reading;
 }
 
 setInterval(async () => {
@@ -105,7 +102,8 @@ setInterval(async () => {
   try {
     const next = await api('/state');
     if (session !== sessionVersion || !canRefreshReminders()) return;
-    const changed = JSON.stringify({ ...state, now: next.now }) !== JSON.stringify(next);
+    const changed = JSON.stringify({ ...state, now: next.now }) !== JSON.stringify(next) ||
+      next.brands.some(({ timezone }) => localDate(state.now, timezone) !== localDate(next.now, timezone));
     state = next;
     if (changed) render();
   } catch {
@@ -191,17 +189,16 @@ function destinationLabel(destination, compact = false) {
 }
 
 function textUsage(text, destination) {
-  const { unit, limit, maxBytes } = destination || {};
-  const bytes = unit === 'bytes' || maxBytes != null ? utf8.encode(text).length : null;
-  let count;
-  if (unit === 'bytes') count = bytes;
-  else if (unit === 'graphemes') count = Array.from(graphemeSegmenter.segment(text)).length;
-  else count = Array.from(text).length;
+  const { unit, limit, maxBytes, network } = destination;
+  const { count, bytes, links } = measureText(text, destination);
   const over = limit != null && count > limit;
   const overBytes = maxBytes != null && bytes > maxBytes;
   const format = (n, units) => n + ' ' + (n === 1 ? units.slice(0, -1) : units);
   const counts = [limit == null ? format(count, unit || 'characters') : count + ' / ' + limit + ' ' + unit];
   if (maxBytes != null) counts.push(bytes + ' / ' + maxBytes + ' UTF-8 bytes');
+  if (links) counts.push(network === 'linkedin'
+    ? 'LinkedIn counts each link as 24 units'
+    : 'Bluesky counts the host plus up to 16 more graphemes per link');
   if (over) counts.push(format(count - limit, unit) + ' over the limit');
   if (overBytes) counts.push(format(bytes - maxBytes, 'bytes') + ' over the limit');
   return { over: over || overBytes, text: counts.join(' · ') };
@@ -247,6 +244,8 @@ function renderAgenda(brands, drafts) {
     const day = node('section', null, 'day');
     if (weeks.some(({ today }) => today === date)) day.classList.add('today');
     const heading = node('h3', null, 'day-heading');
+    heading.dataset.focusKey = 'day:' + date;
+    heading.tabIndex = -1;
     heading.append(node('span', date.slice(-2), 'day-number'), node('span', dateLabel(date, { weekday: 'short', month: 'short' }), 'day-label'));
     day.append(heading);
     const inWeek = ({ today }) => date >= today && date <= offsetDate(today, 6);
@@ -255,6 +254,7 @@ function renderAgenda(brands, drafts) {
         .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
       for (const draft of slots) {
         const slot = button('', () => openDraft(draft.id), 'slot tone-' + brandTone(brand));
+        slot.dataset.focusKey = 'slot:' + draft.id;
         slot.append(brandIdentity(brand), node('span', draftTitle(draft), 'slot-title'),
           node('span', destinationLabel(destinationFor(draft), true), 'slot-meta subtle'),
           node('span', displayTime(draft.scheduledAt, brand.timezone, false), 'slot-meta subtle'),
@@ -263,6 +263,7 @@ function renderAgenda(brands, drafts) {
       }
       if (state.gaps.some((gap) => gap.brandId === brand.id && gap.date === date)) {
         const gap = button('', () => openNewIdea(brand.id), 'gap tone-' + brandTone(brand));
+        gap.dataset.focusKey = 'gap:' + date + ':' + brand.id;
         gap.setAttribute('aria-label', 'New idea for ' + brand.name + ', gap on ' +
           dateLabel(date, { weekday: 'long', month: 'long', day: 'numeric' }));
         gap.append(brandIdentity(brand), node('span', '+ Add idea', 'gap-action'));
@@ -297,6 +298,12 @@ function renderBrandFilter() {
 }
 
 function render() {
+  const focused = document.activeElement;
+  const focusKey = focused?.dataset.focusKey;
+  const fallbackKey = focused?.closest('.day')?.querySelector('.day-heading')?.dataset.focusKey;
+  const wasOverviewLink = focused === get('view-all-brands');
+  const agenda = get('agenda');
+  const agendaScroll = agenda.scrollLeft;
   const view = renderBrandFilter();
   const brands = state.brands.filter((brand) => inView(brand, view));
   const brandIds = new Set(brands.map(({ id }) => id));
@@ -309,18 +316,19 @@ function render() {
   reminders.replaceChildren();
   const uncertain = drafts.filter((draft) => draft.status === 'uncertain');
   const groups = [
-    [uncertain, 'to reconcile', 'due-reminder'],
-    [due, 'due for handoff', 'due-reminder'],
-    [review, 'in review', 'review-reminder'],
+    ['reconcile', uncertain, 'to reconcile', 'due-reminder'],
+    ['due', due, 'due for handoff', 'due-reminder'],
+    ['review', review, 'in review', 'review-reminder'],
   ];
-  reminders.hidden = groups.every(([items]) => !items.length);
-  for (const [items, label, className] of groups) {
+  reminders.hidden = groups.every(([, items]) => !items.length);
+  for (const [key, items, label, className] of groups) {
     if (!items.length) continue;
     const link = button(items.length + ' ' + label + ' →', () => {
       const target = get('queue').querySelectorAll('.card');
       const match = Array.from(target).find((card) => card.dataset.draftId === items[0].id);
       match?.focus();
     }, className);
+    link.dataset.focusKey = 'reminder:' + key;
     reminders.append(link);
   }
   const { name, role } = state.user;
@@ -332,13 +340,14 @@ function render() {
   renderAgenda(brands, drafts);
   get('ideas').replaceChildren(...ideas.map((idea) => {
     const card = button('', () => openIdea(idea.id), 'card');
+    card.dataset.focusKey = 'idea:' + idea.id;
     card.append(node('span', idea.title, 'card-title'), brandIdentity(brandFor(idea.brandId), idea.source));
     if (idea.expired) card.append(badge('Expired', 'attention'));
     return card;
   }));
   const priority = (draft) => {
     if (draft.status === 'uncertain') return 0;
-    if (draft.expired) return 4;
+    if (draftAttention(draft) === 'Expired') return 4;
     if (draft.due) return 1;
     return draft.status === 'review' ? 2 : 3;
   };
@@ -346,7 +355,9 @@ function render() {
     const card = button('', () => openDraft(draft.id), 'card');
     const meta = node('span', null, 'meta');
     meta.append(badge(statuses[draft.status], draft.status));
-    if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
+    const attention = draftAttention(draft);
+    if (attention) meta.append(badge(attention, 'attention'));
+    card.dataset.focusKey = 'draft:' + draft.id;
     card.dataset.draftId = draft.id;
     const copy = node('span', null, 'card-copy');
     copy.append(node('span', draftTitle(draft), 'card-title'), brandIdentity(brandFor(draft.brandId), destinationLabel(destinationFor(draft))));
@@ -355,6 +366,21 @@ function render() {
   }));
   if (!ideas.length) get('ideas').append(node('p', 'No ideas in this view.', 'empty'));
   if (!drafts.length) get('queue').append(node('p', 'No drafts in this view.', 'empty'));
+  agenda.scrollLeft = agendaScroll;
+  if (focusKey) {
+    const candidates = Array.from(get('workspace').querySelectorAll('[data-focus-key]'));
+    const replacement = candidates.find((item) => item.dataset.focusKey === focusKey) ||
+      candidates.find((item) => item.dataset.focusKey === fallbackKey) || get('brand-filter');
+    replacement.focus({ preventScroll: true });
+  } else if (wasOverviewLink && get('overview-note').hidden) {
+    get('brand-filter').focus({ preventScroll: true });
+  }
+}
+
+function draftAttention(draft) {
+  if (['handed_off', 'buffer_draft', 'archived'].includes(draft.status)) return '';
+  if (draft.expired) return 'Expired';
+  return draft.due ? 'Due' : '';
 }
 
 function drawerError(message) {
@@ -522,7 +548,8 @@ function renderDraftContext(id) {
   const brand = brandFor(draft.brandId);
   const meta = node('div', null, 'meta');
   meta.append(brandIdentity(brand, destinationLabel(destinationFor(draft))), badge(statuses[draft.status], draft.status));
-  if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
+  const attention = draftAttention(draft);
+  if (attention) meta.append(badge(attention, 'attention'));
   const destination = destinationFor(draft);
   const count = node('p', '', 'copy-count subtle');
   updateUsage(count, draft.text, destination);
@@ -849,8 +876,9 @@ function openDestinationForm() {
     target.required = isBuffer;
     target.labels[0].textContent = isBuffer ? 'Discovered target' : 'Discovered Metricool brand (optional)';
     const selectedNetwork = state.networks.find(({ id }) => id === network.value);
+    const unit = isBuffer ? selectedNetwork.bufferUnit ?? selectedNetwork.unit : selectedNetwork.unit;
     guidance.textContent = [
-      selectedNetwork.limit == null ? 'No network limit.' : 'Network limit is ' + selectedNetwork.limit + ' ' + selectedNetwork.unit + '.',
+      selectedNetwork.limit == null ? 'No network limit.' : 'Network limit is ' + selectedNetwork.limit + ' ' + unit + '.',
       item && accountCapacity(item) + '.',
       item?.provider === 'metricool' && 'Manual handoff only.',
       isBuffer && !matching.length && 'Discover matching targets from Channels before mapping this account.',

@@ -1,23 +1,17 @@
+import { measureText } from './public/text-length.js';
+export { countText } from './public/text-length.js';
+
 export const networks = [
   { id: 'instagram', name: 'Instagram', limit: 2200, unit: 'characters', buffer: false },
-  { id: 'threads', name: 'Threads', limit: 500, unit: 'bytes', buffer: true },
-  { id: 'facebook_page', name: 'Facebook Pages', limit: 5000, unit: 'characters', buffer: true },
-  { id: 'linkedin', name: 'LinkedIn', limit: 3000, unit: 'characters', buffer: true },
-  { id: 'facebook_group', name: 'Facebook Groups', limit: 5000, unit: 'characters', buffer: false },
+  { id: 'threads', name: 'Threads', limit: 500, unit: 'bytes', buffer: true, bufferUnit: 'UTF-16 units' },
+  { id: 'facebook_page', name: 'Facebook Pages', limit: 5000, unit: 'UTF-16 units', buffer: true },
+  { id: 'linkedin', name: 'LinkedIn', limit: 3000, unit: 'UTF-16 units', buffer: true },
+  { id: 'facebook_group', name: 'Facebook Groups', limit: 5000, unit: 'UTF-16 units', buffer: false },
   { id: 'reddit', name: 'Reddit', limit: null, unit: 'characters', buffer: false },
   { id: 'email', name: 'Email', limit: null, unit: 'characters', buffer: false },
   { id: 'bluesky', name: 'Bluesky', limit: 300, unit: 'graphemes', buffer: true, maxBytes: 3000 },
   { id: 'custom', name: 'Custom', limit: null, unit: 'characters', buffer: false },
 ];
-
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-
-export function countText(text, unit) {
-  if (unit === 'bytes') return Buffer.byteLength(text, 'utf8');
-  if (unit === 'characters') return [...text].length;
-  if (unit === 'graphemes') return [...segmenter.segment(text)].length;
-  throw new RangeError('Unsupported text counting unit.');
-}
 
 const BUFFER_URL = 'https://api.buffer.com';
 const FIND_CHANNELS = `
@@ -132,10 +126,14 @@ export async function sendBufferDraft({ token, channelId, text, network, fetchIm
   if (!destination) {
     return { status: 'rejected', message: 'This network does not support Buffer draft handoff.' };
   }
-  if (countText(text, destination.unit) > destination.limit) {
+  const { count, bytes } = measureText(text, {
+    network,
+    unit: destination.bufferUnit ?? destination.unit,
+  });
+  if (count > destination.limit) {
     return { status: 'rejected', message: 'Draft text exceeds the network limit.' };
   }
-  if (destination.maxBytes !== undefined && countText(text, 'bytes') > destination.maxBytes) {
+  if (destination.maxBytes !== undefined && bytes > destination.maxBytes) {
     return { status: 'rejected', message: 'Draft text exceeds the network byte limit.' };
   }
 

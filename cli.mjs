@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
@@ -16,12 +16,36 @@ function readConfig() {
   return config;
 }
 
+function writeNewFile(path, contents, created) {
+  const fd = openSync(path, 'wx', 0o600);
+  created.push(path);
+  try {
+    writeFileSync(fd, contents);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function saveUser(config, name, token) {
   const key = join(dir, name + '.key');
-  writeFileSync(key, token + '\n', { flag: 'wx', mode: 0o600 });
   const tmp = file + '.new';
-  writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-  renameSync(tmp, file);
+  const created = [];
+  try {
+    writeNewFile(key, token + '\n', created);
+    writeNewFile(tmp, JSON.stringify(config, null, 2) + '\n', created);
+    renameSync(tmp, file);
+  } catch (error) {
+    let cleanupFailed = false;
+    for (const path of created.reverse()) {
+      try {
+        unlinkSync(path);
+      } catch (cleanupError) {
+        cleanupFailed ||= cleanupError.code !== 'ENOENT';
+      }
+    }
+    if (cleanupFailed) throw new Error(`${error.message}. Could not remove all newly created files.`, { cause: error });
+    throw error;
+  }
   console.log('Move the new access key from %s to a password manager. Restart after config changes.', key);
 }
 
@@ -33,7 +57,13 @@ async function run() {
     const { seedDemo } = await import('./demo.mjs');
     const token = provision(config, 'owner', 'owner', []);
     mkdirSync(dir, { mode: 0o700 });
-    saveUser(config, 'owner', token);
+    try {
+      saveUser(config, 'owner', token);
+    } catch (error) {
+      // Remove only the directory this init created, and only if still empty.
+      try { rmdirSync(dir); } catch { /* Preserve the original error. */ }
+      throw error;
+    }
     if (demo) await seedDemo({ dbPath, config, token });
   } else if (command === 'add' && args.length === 3) {
     const [name, role, ids] = args;
