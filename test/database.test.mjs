@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { importSqlite, openDatabase } from '../database.mjs';
+import { importSqlite, openDatabase, StorageError } from '../database.mjs';
 
 const instanceId = 'synthetic-test';
 const databaseUrl = process.env.POSTBOX_TEST_DATABASE_URL;
@@ -54,13 +54,18 @@ test('SQLite serializes transactions, rolls back, and binds a database to an ins
   await assert.rejects(transaction, /rollback test/);
   assert.equal((await outside).n, 2);
   await db.close();
-  await assert.rejects(openDatabase({ dbPath, instanceId: 'different' }), /different instance/);
+  await assert.rejects(openDatabase({ dbPath, instanceId: 'different' }), {
+    name: StorageError.name, message: /different instance/,
+  });
 });
 
 test('PostgreSQL imports SQLite offline, preserves ordering and enforces session ownership', {
   skip: !databaseUrl && 'requires a blank ephemeral POSTBOX_TEST_DATABASE_URL',
-  timeout: 30_000,
+  timeout: 45_000,
 }, async t => {
+  await assert.rejects(openDatabase({ databaseUrl, instanceId, requireExisting: true }), {
+    name: StorageError.name, message: /no existing instance/,
+  });
   const dbPath = await sourcePath(t);
   const sqlite = await openDatabase({ dbPath, instanceId });
   try {
@@ -71,9 +76,11 @@ test('PostgreSQL imports SQLite offline, preserves ordering and enforces session
   await importSqlite({ dbPath, databaseUrl, instanceId });
   let disconnects = 0;
   const onDisconnect = () => { disconnects += 1; };
-  const db = await openDatabase({ databaseUrl, instanceId, onDisconnect });
+  const db = await openDatabase({ databaseUrl, instanceId, onDisconnect, requireExisting: true });
   t.after(() => db.close());
-  await assert.rejects(openDatabase({ databaseUrl, instanceId, onDisconnect }), /session/);
+  await assert.rejects(openDatabase({ databaseUrl, instanceId, onDisconnect }), {
+    name: StorageError.name, message: /session is already in use/,
+  });
   await verifyQueries(db);
   const result = await db.prepare('INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)')
     .run('draft-1', 'update', 'Example', '2026-01-01');
@@ -100,6 +107,16 @@ test('PostgreSQL imports SQLite offline, preserves ordering and enforces session
   await assert.rejects(interrupted.exec('SELECT 1'), /session was lost/);
   await interrupted.close();
   assert.equal(disconnects, 1);
-  const recovered = await openDatabase({ databaseUrl, instanceId });
+  const recovered = await openDatabase({ databaseUrl, instanceId, onDisconnect });
+  t.after(() => recovered.close());
+  await assert.rejects(recovered.transaction(async () => {
+    await recovered.prepare(insertIdea).run('rollback', 'sample', 'Temporary', '2026-01-01');
+    await recovered.prepare(insertIdea).run('rollback', 'sample', 'Duplicate', '2026-01-01');
+  }), { message: 'Postbox PostgreSQL query failed.' });
+  assert.equal((await recovered.prepare('SELECT count(*) AS n FROM ideas').get()).n, 2);
+  assert.equal(disconnects, 1);
+  await assert.rejects(recovered.exec('SELECT pg_sleep(20)'), /query timed out/);
+  await assert.rejects(recovered.exec('SELECT 1'), /session was lost/);
   await recovered.close();
+  assert.equal(disconnects, 2);
 });

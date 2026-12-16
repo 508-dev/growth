@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 
+export class StorageError extends Error {
+  name = 'StorageError';
+}
+
 const tables = {
   ideas: 'id brandId title body source externalId expiresAt createdAt',
   drafts: 'id ideaId channel text status version scheduledAt updatedAt bufferId note',
@@ -125,7 +129,18 @@ function serialize(query, shutDown, begin, onClosing) {
 
 async function connectPostgres(databaseUrl, onDisconnect) {
   const { Client } = (await import('pg')).default;
-  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 10_000 });
+  let client;
+  try {
+    client = new Client({
+      connectionString: databaseUrl,
+      connectionTimeoutMillis: 10_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      query_timeout: 15_000,
+    });
+  } catch {
+    throw new Error('Could not configure the Postbox PostgreSQL session.');
+  }
   let failed = false;
   let ready = false;
   const markFailed = () => {
@@ -138,22 +153,46 @@ async function connectPostgres(databaseUrl, onDisconnect) {
   };
   client.on('error', markFailed);
   client.on('end', markFailed);
+  let ending;
+  const end = () => {
+    ending ??= client.end().catch(() => {
+      throw new Error('Could not close the Postbox PostgreSQL session.');
+    });
+    return ending;
+  };
+  async function query(sql, params) {
+    if (failed) throw new Error('Postbox PostgreSQL session was lost.');
+    let result;
+    try {
+      result = await client.query(sql, params);
+    } catch (error) {
+      if (error.message === 'Query read timeout') {
+        markFailed();
+        // The query can still be running on the server. Closing the client drops the session lock.
+        void end().catch(() => {});
+        throw new Error('Postbox PostgreSQL query timed out.');
+      }
+      if (failed) throw new Error('Postbox PostgreSQL session was lost.');
+      throw new Error('Postbox PostgreSQL query failed.');
+    }
+    if (failed) throw new Error('Postbox PostgreSQL session was lost.');
+    return result;
+  }
   try {
     await client.connect();
-    const { rows } = await client.query('SELECT pg_try_advisory_lock(175231299, 1) AS locked');
-    if (!rows[0].locked) throw new Error('Postbox database is already in use.');
+    const { rows } = await query('SELECT pg_try_advisory_lock(175231299, 1) AS locked');
+    if (!rows[0].locked) throw new StorageError('Postbox database session is already in use.');
   } catch (error) {
-    await client.end().catch(() => {});
-    throw new Error('Could not acquire the Postbox PostgreSQL session.', { cause: error });
+    await end().catch(() => {});
+    if (error instanceof StorageError) throw error;
+    throw new Error('Could not acquire the Postbox PostgreSQL session.');
   }
   const db = serialize(async (method, sql, params) => {
-    if (failed) throw new Error('Postbox PostgreSQL session was lost.');
-    const result = await client.query(postgresSql(sql), params);
-    if (failed) throw new Error('Postbox PostgreSQL session was lost.');
+    const result = await query(postgresSql(sql), params);
     if (method === 'get') return postgresRow(result.rows[0], result.fields);
     if (method === 'all') return result.rows.map(row => postgresRow(row, result.fields));
     if (method === 'run') return { changes: result.rowCount };
-  }, () => client.end(), 'BEGIN', () => { ready = false; });
+  }, end, 'BEGIN', () => { ready = false; });
   return {
     db,
     markReady() {
@@ -178,8 +217,8 @@ function connectSqlite(dbPath) {
   }, () => sqlite.close(), 'BEGIN IMMEDIATE');
 }
 
-export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconnect }) {
-  if (typeof instanceId !== 'string' || !instanceId.trim()) throw new Error('A Postbox instanceId is required.');
+export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconnect, requireExisting = false }) {
+  if (typeof instanceId !== 'string' || !instanceId.trim()) throw new StorageError('A Postbox instanceId is required.');
   const { db, markReady } = databaseUrl
     ? await connectPostgres(databaseUrl, onDisconnect)
     : { db: connectSqlite(dbPath) };
@@ -188,9 +227,12 @@ export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconne
       await db.exec(schema(Boolean(databaseUrl)));
       const existing = await db.prepare('SELECT instanceId FROM postbox_instance WHERE singleton = 1').get();
       if (!existing) {
+        if (databaseUrl && requireExisting) {
+          throw new StorageError('Postbox PostgreSQL database has no existing instance.');
+        }
         await db.prepare('INSERT INTO postbox_instance (singleton, instanceId) VALUES (1, ?)').run(instanceId);
       } else if (existing.instanceId !== instanceId) {
-        throw new Error('Postbox database belongs to a different instance.');
+        throw new StorageError('Postbox database belongs to a different instance.');
       }
     });
     markReady?.();
@@ -202,24 +244,24 @@ export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconne
 }
 
 export async function importSqlite({ dbPath, databaseUrl, instanceId }) {
-  if (!databaseUrl) throw new Error('A PostgreSQL destination is required.');
+  if (!databaseUrl) throw new StorageError('A PostgreSQL destination is required.');
   const source = new DatabaseSync(dbPath, { readOnly: true });
   try {
     source.exec('BEGIN');
     const hasTable = source.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
     if (hasTable.get('postbox_instance')) {
       const row = source.prepare('SELECT instanceId FROM postbox_instance WHERE singleton = 1').get();
-      if (row?.instanceId !== instanceId) throw new Error('SQLite source belongs to a different instance.');
+      if (row?.instanceId !== instanceId) throw new StorageError('SQLite source belongs to a different instance.');
     }
     for (const table of ['ideas', 'drafts', 'activity']) {
-      if (!hasTable.get(table)) throw new Error('SQLite source is missing the Postbox schema.');
+      if (!hasTable.get(table)) throw new StorageError('SQLite source is missing the Postbox schema.');
     }
     const db = await openDatabase({ databaseUrl, instanceId });
     try {
       await db.transaction(async () => {
         for (const table of Object.keys(tables)) {
           if (await db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) {
-            throw new Error('PostgreSQL import destination must be empty.');
+            throw new StorageError('PostgreSQL import destination must be empty.');
           }
         }
         for (const [table, names] of Object.entries(tables)) {
