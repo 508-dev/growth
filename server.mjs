@@ -196,7 +196,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     const counts = user.brands.map(brand => {
       const rows = drafts.filter(draft => draft.brandId === brand.id);
       const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft'].includes(draft.status)
-        || (!draft.expired && draft.status === 'scheduled')).map(draft => draft.scheduledDate));
+        || (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
       const today = new Date(`${localDate(formatters.get(brand.id), at)}T00:00:00.000Z`);
       let gapCount = 0;
       for (let day = 0; day < 7; day++, today.setUTCDate(today.getUTCDate() + 1)) {
@@ -218,11 +218,17 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
 
     const ideas = sql(`SELECT * FROM ideas WHERE brandId IN (${placeholders})
       ORDER BY createdAt DESC, rowid DESC`).all(...brandIds).map(row => viewIdea(row, at));
-    const activity = sql(`SELECT a.draftId, a.action, a.actor, a.at FROM activity a
-      JOIN drafts d ON d.id = a.draftId JOIN ideas i ON i.id = d.ideaId
-      WHERE i.brandId IN (${placeholders}) ORDER BY a.id DESC LIMIT 50`).all(...brandIds);
-    const brands = user.brands.map(({ id, name, timezone, buffer }) => ({
-      id, name, timezone, bufferChannels: process.env.BUFFER_TOKEN ? bufferChannels.filter(channel => buffer?.[channel]) : [],
+    const activity = sql(`
+      WITH ranked AS (
+        SELECT a.*, ROW_NUMBER() OVER (PARTITION BY i.brandId ORDER BY a.id DESC) AS rank
+        FROM activity a
+        JOIN drafts d ON d.id = a.draftId JOIN ideas i ON i.id = d.ideaId
+        WHERE i.brandId IN (${placeholders})
+      )
+      SELECT draftId, action, actor, at FROM ranked WHERE rank <= 50 ORDER BY id DESC
+    `).all(...brandIds);
+    const brands = user.brands.map(({ id, name, timezone, buffer, overview }) => ({
+      id, name, timezone, overview: overview !== false, bufferChannels: process.env.BUFFER_TOKEN ? bufferChannels.filter(channel => buffer?.[channel]) : [],
     }));
     return { ...base, user: { name: user.name, role: user.role }, brands, ideas, drafts, activity, gaps };
   }
@@ -230,11 +236,11 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
   function createIdea(user, body) {
     const brand = brandFor(user, body.brandId);
     const title = string(body.title, 'title', 160);
-    const content = body.body === undefined ? null : string(body.body, 'body', 8000, false);
-    const source = body.source === undefined ? null : string(body.source, 'source', 160);
-    const externalId = body.externalId === undefined ? null : string(body.externalId, 'externalId', 500);
+    const content = body.body == null ? null : string(body.body, 'body', 8000, false);
+    const source = body.source == null ? null : string(body.source, 'source', 160);
+    const externalId = body.externalId == null ? null : string(body.externalId, 'externalId', 500);
     if ((source === null) !== (externalId === null)) invalid('Supply source and externalId together.');
-    const expiresAt = body.expiresAt === undefined ? null : instant(body.expiresAt, 'expiresAt');
+    const expiresAt = body.expiresAt == null ? null : instant(body.expiresAt, 'expiresAt');
     return transaction(() => {
       const at = now();
       if (source !== null) {
@@ -327,7 +333,8 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
           delivery = { channelId: brand.buffer[row.channel], text: row.text };
           break;
       }
-      return save(row, user, at, action);
+      const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
+      return save(row, user, at, auditAction);
     });
     if (!delivery) return result;
 
@@ -350,7 +357,15 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
         row.status = outcome?.status === 'rejected' ? 'scheduled' : 'uncertain';
       }
       const auditAction = row.status === 'scheduled' ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
-      return save(row, user, now(), auditAction);
+      const saved = save(row, user, now(), auditAction);
+      if (row.status === 'buffer_draft') return saved;
+
+      // The adapter returns fixed user-facing messages for these outcomes.
+      const adapterMessage = ['rejected', 'uncertain'].includes(outcome?.status) ? outcome.message : null;
+      const fallback = row.status === 'scheduled'
+        ? 'Buffer rejected the draft. Check the channel settings and draft text.'
+        : 'Buffer did not confirm the draft outcome. Check Buffer before retrying.';
+      return { ...saved, message: adapterMessage || fallback };
     });
   }
 

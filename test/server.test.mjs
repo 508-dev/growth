@@ -12,7 +12,7 @@ const config = {
   instanceId: 'fictional-instance',
   brands: [
     { id: 'tide', name: 'Tide Atlas', timezone: 'America/Los_Angeles', buffer: { threads: 'fixture-target' } },
-    { id: 'fern', name: 'Fern & Fold', timezone: 'Europe/London' },
+    { id: 'fern', name: 'Fern & Fold', timezone: 'Europe/London', overview: false },
   ],
   users: ['owner', 'editor', 'agent', 'reader'].map(role => ({
     role, name: role, brandIds: ['tide'], tokenHash: createHash('sha256').update(role).digest('hex'),
@@ -119,6 +119,8 @@ test('checks revisions and follows review, schedule, edit and handoff transition
 
 test('deduplicates per brand, validates input, and derives expiry and DST-aware gaps', async t => {
   const { api, idea, draft, act, scheduled, setTime, start, stop } = await fixture(t);
+  const manual = await idea({ body: null, source: null, externalId: null, expiresAt: null });
+  for (const field of ['body', 'source', 'externalId', 'expiresAt']) assert.equal(manual[field], null);
   const event = { source: 'fixture', externalId: 'event', expiresAt: '2026-03-09T07:00:00Z' };
   await api('ideas', { body: { brandId: 'tide', title: 'An event', ...event, externalId: 'event\u0000suffix' }, status: 400 });
   const item = await idea(event);
@@ -169,12 +171,13 @@ test('omits Buffer capability without a token and reserves delivery before provi
   assert.equal(calls, 0);
 
   process.env.BUFFER_TOKEN = 'fictional-test-token';
-  const delivery = act(slot, 'buffer');
+  const delivery = api(`drafts/${slot.id}/buffer`, { body: { version: slot.version } });
   try {
     assert.equal(await Promise.race([entered.promise, delivery]), 'fixture-target');
     const sending = (await api('state')).drafts[0];
     assert.equal(sending.status, 'sending');
     assert.deepEqual(sending.allowedActions, []);
+    assert.equal((await api('summary')).brands[0].gaps, 6);
     await act(slot, 'buffer', {}, { status: 409 });
     await act(sending, 'edit', { text: 'In flight' }, { status: 403 });
 
@@ -200,15 +203,18 @@ test('omits Buffer capability without a token and reserves delivery before provi
       recovered.close();
     }
   } finally {
-    deliver.resolve({ status: 'uncertain' });
+    deliver.resolve({ status: 'uncertain', message: 'Check Buffer before retrying.' });
     await delivery;
   }
 
-  const uncertain = await delivery;
+  const { draft: uncertain, message } = await delivery;
+  assert.equal(message, 'Check Buffer before retrying.');
+  assert.equal((await api('summary')).brands[0].gaps, 6);
   assert.equal(uncertain.status, 'uncertain');
   await act(uncertain, 'buffer', {}, { status: 403 });
   assert.equal(calls, 1);
   assert.equal((await act(uncertain, 'resolve', { found: false })).status, 'scheduled');
+  assert.equal((await api('state')).activity[0].action, 'resolve_absent');
 });
 
 test('returns to scheduled on explicit rejection and records a successful Buffer draft', async t => {
@@ -224,7 +230,9 @@ test('returns to scheduled on explicit rejection and records a successful Buffer
     sent = true;
     return { status: 'rejected', message: 'Fixture rejection' };
   });
-  const rejected = await act(await scheduled(), 'buffer');
+  const slot = await scheduled();
+  const { draft: rejected, message } = await api(`drafts/${slot.id}/buffer`, { body: { version: slot.version } });
+  assert.equal(message, 'Fixture rejection');
   assert.equal(rejected.status, 'scheduled');
   const completed = await act(rejected, 'buffer');
   assert.equal(completed.status, 'buffer_draft');
@@ -233,4 +241,51 @@ test('returns to scheduled on explicit rejection and records a successful Buffer
   const state = await api('state');
   assert.deepEqual(state.brands[0].bufferChannels, ['threads']);
   assert.ok(!JSON.stringify(state).includes('fixture-target'));
+});
+
+test('keeps completed handoffs on the agenda and allows reconciliation after expiry', async t => {
+  const previousToken = process.env.BUFFER_TOKEN;
+  process.env.BUFFER_TOKEN = 'fictional-test-token';
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.BUFFER_TOKEN;
+    else process.env.BUFFER_TOKEN = previousToken;
+  });
+  const { api, idea, scheduled, act, setTime } = await fixture(t, async () => {
+    throw new Error('Internal fixture error');
+  });
+  const event = await idea({ expiresAt: '2026-03-09T06:45:00Z' });
+  const pending = await scheduled(event);
+  const { draft: uncertain, message } = await api(`drafts/${pending.id}/buffer`, { body: { version: pending.version } });
+  assert.equal(message, 'Buffer did not confirm the draft outcome. Check Buffer before retrying.');
+  assert.equal(uncertain.status, 'uncertain');
+
+  setTime('2026-03-09T06:45:00.000Z');
+  const state = await api('state');
+  const isGap = gap => gap.brandId === 'tide' && gap.date === pending.scheduledDate;
+  assert.ok(state.gaps.some(isGap));
+  assert.deepEqual(state.drafts.find(draft => draft.id === uncertain.id).allowedActions, ['resolve']);
+  const found = await act(uncertain, 'resolve', { found: true });
+  assert.equal(found.status, 'buffer_draft');
+  assert.equal(found.expired, true);
+  const resolved = await api('state');
+  assert.equal(resolved.activity[0].action, 'resolve_found');
+  assert.ok(!resolved.gaps.some(isGap));
+});
+
+test('reports overview preferences and keeps the newest 50 activity events per authorized brand', async t => {
+  const { api, idea, draft } = await fixture(t);
+  const fernDraft = await draft(await idea({ brandId: 'fern' }));
+  const tideIdea = await idea();
+  const oldest = await draft(tideIdea);
+  await Promise.all(Array.from({ length: 50 }, () => draft(tideIdea)));
+
+  const owner = await api('state');
+  assert.deepEqual(owner.brands.map(({ id, overview }) => ({ id, overview })), [
+    { id: 'tide', overview: true }, { id: 'fern', overview: false },
+  ]);
+  assert.equal(owner.activity.length, 51);
+  assert.equal(owner.activity.at(-1).draftId, fernDraft.id);
+  assert.ok(owner.activity.every(event => event.draftId !== oldest.id));
+  assert.deepEqual((await api('state', { role: 'editor' })).activity, owner.activity.slice(0, 50));
+  assert.deepEqual((await api('summary')).brands.map(({ id }) => id), ['tide', 'fern']);
 });
