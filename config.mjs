@@ -21,7 +21,7 @@ export function validate(config) {
   const check = (valid, message) => {
     if (!valid) throw new Error(message);
   };
-  const label = value => typeof value === 'string' && value.trim() && value.length <= 80;
+  const label = value => typeof value === 'string' && value.trim() && value.length <= 80 && !value.includes('\0');
   const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(value);
   check(label(config?.instanceId), 'Missing instance ID');
   check(Array.isArray(config.brands) && config.brands.length, 'Add at least one brand');
