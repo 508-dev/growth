@@ -60,6 +60,12 @@ Stop the server and back up the entire data directory. Start Postbox with the sa
 - Postbox opens an existing `growth.sqlite` in place. New instances use `postbox.sqlite`. If both files exist, startup stops so you can verify which database belongs with your configuration.
 - Named accounts use `POSTBOX_BUFFER_…` and `POSTBOX_METRICOOL_…`. Existing `GROWTH_` variables still work when the corresponding new variable is unset. An explicitly blank new token disables that account's provider access. The API routes and account IDs are unchanged.
 
+### Rolling back to Growth
+
+Stop Postbox and take a separate backup of the current directory first. Growth only reads `GROWTH_DATA` and `growth.sqlite`. Starting it against a Postbox-only database can create an empty second store. Keep new Postbox installations on Postbox.
+
+For an upgraded installation, point `GROWTH_DATA` at the original directory with the existing `growth.sqlite`, configuration and SQLite side files. If both database names exist, keep the service offline until you identify the authoritative copy and reconcile any later work. Remove or revoke legacy provider tokens for disabled accounts before restart. Growth ignores blank `POSTBOX_` overrides. Verify drafts, approvals and outstanding handoffs before reopening access.
+
 ## Keep a busy brand separate
 
 Set `overview` to `false` on that brand in `config.json` and restart. By default every brand is included.
