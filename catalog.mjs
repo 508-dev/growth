@@ -82,15 +82,20 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
     return { account: accounts().find(account => account.id === id) };
   }
 
+  function limits(network, provider) {
+    const { limit, unit, bufferUnit, maxBytes } = byNetwork.get(network);
+    return { limit, maxBytes, unit: provider === 'buffer' ? bufferUnit ?? unit : unit };
+  }
+
   // One lookup per brand regardless of how many drafts reference its destinations.
   function channels(brandId) {
     const brand = findBrand(brandId);
     if (!brand) return [];
     const result = builtins.map(id => {
-      const { name, limit, unit } = byNetwork.get(id);
       const linked = !!brand.buffer?.[id];
+      const provider = linked ? 'buffer' : 'manual';
       return {
-        id, name, network: id, limit, unit, provider: linked ? 'buffer' : 'manual',
+        id, name: byNetwork.get(id).name, network: id, provider, ...limits(id, provider),
         targetName: null, accountName: linked ? 'Default Buffer' : null, archived: false,
         canBuffer: linked && !!process.env.BUFFER_TOKEN?.trim(),
       };
@@ -100,7 +105,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       FROM destinations d LEFT JOIN accounts a ON d.accountId=a.id
       WHERE d.brandId=? ORDER BY d.rowid`).all(brandId);
     for (const row of rows) {
-      const { limit, unit, maxBytes } = byNetwork.get(row.network);
+      const { limit, unit, maxBytes } = limits(row.network, row.provider);
       if (!row.archived && row.provider === 'buffer' && !targets.has(row.accountId)) {
         const list = JSON.parse(getAccount(row.accountId).targets);
         targets.set(row.accountId, new Map(list.map(t => [t.id, t.network])));

@@ -196,6 +196,9 @@ function textUsage(text, destination) {
   const format = (n, units) => n + ' ' + (n === 1 ? units.slice(0, -1) : units);
   const counts = [limit == null ? format(count, unit || 'characters') : count + ' / ' + limit + ' ' + unit];
   if (maxBytes != null) counts.push(bytes + ' / ' + maxBytes + ' UTF-8 bytes');
+  if (links) counts.push(network === 'linkedin'
+    ? 'LinkedIn counts each link as 24 units'
+    : 'Bluesky counts the host plus up to 16 more graphemes per link');
   if (over) counts.push(format(count - limit, unit) + ' over the limit');
   if (overBytes) counts.push(format(bytes - maxBytes, 'bytes') + ' over the limit');
   return { over: over || overBytes, text: counts.join(' · ') };

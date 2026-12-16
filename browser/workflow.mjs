@@ -9,7 +9,7 @@ import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
 
-async function desk(t, { sendBuffer, discover, separate = false } = {}) {
+async function desk(t, { sendBuffer, discover, separate = false, timers = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'growth-browser-'));
   const config = newInstance(structuredClone(demoBrands));
   if (separate) config.brands[0].overview = false;
@@ -33,13 +33,14 @@ async function desk(t, { sendBuffer, discover, separate = false } = {}) {
     locale: 'en-US', timezoneId: 'Asia/Tokyo',
     permissions: ['clipboard-read', 'clipboard-write'],
   });
-  await page.clock.setFixedTime(now);
+  if (timers) await page.clock.install({ time: now });
+  else await page.clock.setFixedTime(now);
   page.setDefaultTimeout(12000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const capture = async name => {
     if (process.env.GROWTH_SCREENSHOTS === '1') {
-      await page.screenshot({ path: 'docs/images/' + name + '.png', animations: 'disabled' });
+      await page.screenshot({ path: 'docs/images/' + name + '.png', animations: 'disabled', fullPage: name === 'reminders' });
     }
   };
   await page.goto('http://127.0.0.1:' + app.server.address().port);
@@ -231,8 +232,8 @@ Take the early boat for a whole day on the coast. From the pier, follow the blue
 
 The fare covers a passenger ticket in both directions. Check seats, departure dates and the last return sailing before you book. Fares may change as the boat fills up.
 
-Save this route for your next coastal getaway.`);
-  assert.match(await page.innerText('#draft-text-count'), /501.*500.*bytes.*1 byte over/);
+Bookmark this route for your next coastal getaway.`);
+  assert.match(await page.innerText('#draft-text-count'), /501.*500.*UTF-16 units.*1 UTF-16 unit over/);
   await confirm();
   const act = async action => {
     await page.click('[data-action="' + action + '"]');
@@ -255,4 +256,49 @@ Save this route for your next coastal getaway.`);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].channelId, 'bay');
   assert.equal(sent[0].network, 'threads');
+});
+
+test('the composer counts links per destination and preserves the original copy', async t => {
+  const { page, capture } = await desk(t);
+  await page.click('#manage-channels');
+  await page.click('#add-destination');
+  await page.fill('#destination-name', 'Coast journal');
+  await page.selectOption('#destination-network', 'bluesky');
+  await page.click('#drawer-form button.primary');
+  await page.waitForSelector('#add-destination');
+  await page.click('#close-drawer');
+  await page.locator('#ideas .card').filter({ hasText: 'Port Vale' }).click();
+
+  const intro = 'A weekend on foot in Port Vale. Follow the blue trail from the pier to the old lighthouse.\n\nRead the guide at ';
+  const url = 'https://tide.example/guides/port-vale/lighthouse-walk?season=summer&route=coastal';
+  await page.selectOption('#draft-channel', 'linkedin');
+  await page.fill('#draft-text', intro + url);
+  const counter = page.locator('#draft-text-count');
+  assert.ok((await counter.innerText()).startsWith((intro.length + 24) + ' / 3000'));
+  assert.match(await counter.innerText(), /24 units/);
+  await capture('linkedin-links');
+  const bluesky = page.locator('#draft-channel option').filter({ hasText: 'Coast journal' });
+  await page.selectOption('#draft-channel', await bluesky.getAttribute('value'));
+  const expected = intro.length + 'tide.example'.length + 16;
+  assert.ok((await counter.innerText()).startsWith(expected + ' / 300'));
+  assert.match(await counter.innerText(), /host plus up to 16 more graphemes/);
+  await capture('bluesky-links');
+  await page.click('#drawer-form button');
+  await page.click('[data-action="edit"]');
+  assert.equal(await page.inputValue('#edit-text'), intro + url);
+  assert.ok((await page.innerText('#edit-text-count')).startsWith(expected + ' / 300'));
+});
+
+test('a focused queue card survives the reminder refresh as priorities change', async t => {
+  const { page, now, capture } = await desk(t, { timers: true });
+  await page.locator('#reminders .due-reminder').press('Enter');
+  const focused = page.locator(':focus');
+  const key = await focused.getAttribute('data-focus-key');
+  assert.match(key, /^draft:/);
+  now.setUTCHours(now.getUTCHours() + 24);
+  await Promise.all([page.waitForResponse('**/api/v1/state'), page.clock.fastForward(60_000)]);
+  await page.locator('#queue .card').first().filter({ hasText: 'Bookbinding open house' }).waitFor();
+  assert.equal(await focused.getAttribute('data-focus-key'), key);
+  assert.match(await focused.innerText(), /Expired/);
+  await capture('reminders');
 });

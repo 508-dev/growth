@@ -83,17 +83,21 @@ Existing `brand.buffer` mappings for Threads and LinkedIn with `BUFFER_TOKEN` st
 
 ### Text limits
 
-The editor counts while you type. You can save [over-limit work](docs/images/limit.png), but must shorten it for approval and Buffer handoff. These defaults follow [Buffer's published limits](https://support.buffer.com/en-us/articles/character-limits-for-each-social-network-mNDqsEV9Nf) for plain text or standard captions.
+The editor counts while you type. You can save [over-limit work](docs/images/limit.png), but must shorten it for approval and Buffer handoff. Growth applies [Buffer’s API counting rules](https://developers.buffer.com/guides/character-limits.html) for text drafts. Use explicit HTTP or HTTPS links with a full hostname. Bare domains and single-label names count as ordinary text. Growth leaves URLs untouched and never visits them. The same LinkedIn and Bluesky estimates appear for manual destinations. Native editors may differ.
+
+For example, a 100-character link on [LinkedIn](docs/images/linkedin-links.png) uses 24 units. On [Bluesky](docs/images/bluesky-links.png) the host counts in full, plus up to 16 more graphemes for the path, query and fragment. The separate Bluesky byte check still uses the original text. Facebook and Threads count the full URL.
 
 | Network | Default limit | Handoff |
 | --- | --- | --- |
-| Threads | 500 UTF-8 bytes | Buffer draft or manual |
-| LinkedIn | 3,000 characters | Buffer draft or manual |
-| Facebook Pages | 5,000 characters | Buffer draft or manual |
+| Threads | 500 UTF-16 units via Buffer, 500 UTF-8 bytes for manual copy | Buffer draft or manual |
+| LinkedIn | 3,000 UTF-16 units | Buffer draft or manual |
+| Facebook Pages | 5,000 UTF-16 units | Buffer draft or manual |
 | Bluesky | [300 graphemes and 3,000 UTF-8 bytes](https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/feed/post.json) | Buffer draft or manual |
 | Instagram | 2,200 caption characters | Manual with media in the destination tool |
-| Facebook Groups | 5,000 characters | Manual |
+| Facebook Groups | 5,000 UTF-16 units | Manual |
 | Reddit, email, custom | Set an optional local limit | Manual |
+
+Buffer's [general help guide](https://support.buffer.com/en-us/articles/character-limits-for-each-social-network-mNDqsEV9Nf) lists a byte limit for Threads, while its API guide specifies UTF-16. Growth uses the API guide for Buffer destinations and keeps the byte limit for manual Threads drafts.
 
 A destination may specify a tighter limit. The editor also caps copy at 8,000 UTF-16 code units. Check media, links, topic, subject line and community rules in the destination tool. Provider-specific counting and policies can change.
 

@@ -2,13 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { countText, sendBufferDraft } from './buffer.mjs';
+import { sendBufferDraft } from './buffer.mjs';
+import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
 
@@ -294,10 +296,11 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
 
   function enforceTextLimit(channel, text) {
     if (!channel) invalid('Invalid channel.');
-    if (channel.limit !== null && countText(text, channel.unit) > channel.limit) {
+    const { count, bytes } = measureText(text, channel);
+    if (channel.limit !== null && count > channel.limit) {
       throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.limit} ${channel.unit}.`);
     }
-    if (channel.maxBytes != null && countText(text, 'bytes') > channel.maxBytes) {
+    if (channel.maxBytes != null && bytes > channel.maxBytes) {
       throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.maxBytes} bytes.`);
     }
   }

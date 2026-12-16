@@ -46,6 +46,10 @@ State includes the `networks` catalog and per-brand `channels`. Use each channel
 
 Profile IDs start with a lowercase letter and contain up to 32 lowercase letters, digits or hyphens. They cannot be reused. Buffer requires a declared plan (`free` or `paid`) and a discovered compatible channel. Metricool takes a numeric user ID as a string and an optional discovered brand target. Resolve pending Buffer handoffs before archiving a destination. Archive linked destinations before archiving the account. These operations affect only the local catalog.
 
+### Count draft text
+
+Use the destination's own `unit` and `limit`. A network may expose a `bufferUnit` override for Buffer destinations. For example, Threads uses `UTF-16 units` through Buffer and `bytes` for manual drafts. The browser and server share [measureText](../public/text-length.js), which returns the effective count, raw UTF-8 bytes and number of weighted HTTP(S) links. LinkedIn weights each recognized link at 24 units. Bluesky counts its host plus at most 16 more graphemes. Check `maxBytes` separately against the original text. The server rejects over-limit approval and Buffer handoff with `channel_limit_exceeded` (400).
+
 ## Read and act
 
 - `GET /api/v1/state` returns `instanceId`, server `now`, `user`, `brands`, `ideas`, `drafts`, recent `activity` and `gaps` as brand ID and local date pairs. Each brand’s `overview` boolean controls initial dashboard inclusion. State and summary always include all authorized brands. Activity includes up to 50 events per brand. An unexpired scheduled draft, including one with a pending or uncertain Buffer handoff, fills a day. Recorded handoffs stay on the calendar even after the offer expires. Due means the scheduled instant has arrived and the item is still scheduled and unexpired.
