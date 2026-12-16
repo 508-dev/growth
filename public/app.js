@@ -63,7 +63,7 @@ function notice(message) {
 async function api(path, payload) {
   const response = await fetch('/api/v1' + path, {
     method: payload === undefined ? 'GET' : 'POST',
-    headers: { Authorization: 'Bearer ' + token, ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: payload === undefined ? undefined : JSON.stringify(payload),
     cache: 'no-store',
   });
@@ -335,6 +335,7 @@ function render() {
   get('identity').textContent = name.trim().toLowerCase() === role ? name : name + ' · ' + role;
   get('new-idea').disabled = !state.brands.length;
   get('manage-channels').hidden = state.user.role !== 'owner';
+  get('settings').hidden = state.user.role !== 'owner';
   get('idea-count').textContent = ideas.length;
   get('draft-count').textContent = drafts.length + ' total';
   renderAgenda(brands, drafts);
@@ -741,6 +742,8 @@ function manageChannels(message = '') {
     const env = node('p', 'Server token ', 'subtle');
     env.append(node('code', account.env));
     row.append(title, node('p', accountCapacity(account), 'subtle'), env);
+    if (account.tokenSource === 'env') row.append(node('p', 'The environment token takes precedence over any saved token.', 'subtle'));
+    if (account.tokenSource === 'file') row.append(node('p', 'Using a token saved on the server.', 'subtle'));
     if (account.provider === 'metricool') row.append(node('p', 'Metricool is for manual handoff. Discovery lists brands only.', 'subtle'));
     if (account.targets.length) {
       const details = node('details');
@@ -765,6 +768,11 @@ function manageChannels(message = '') {
       archive.setAttribute('aria-label', 'Archive account ' + account.name);
       archive.disabled = account.count > 0;
       controls.append(discover, archive);
+      if (state.settingsEnabled && account.tokenSource !== 'env') {
+        const tokenControl = button(account.tokenSource === 'file' ? 'Manage token' : 'Set token', () => openProviderToken(account));
+        tokenControl.dataset.accountToken = account.id;
+        controls.append(tokenControl);
+      }
       row.append(controls);
       if (archive.disabled) row.append(node('p', 'Archive this account’s destinations first.', 'subtle'));
     }
@@ -900,12 +908,161 @@ function openDestinationForm() {
   finish();
 }
 
-get('signin-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
+function suggestedBrandId(name) {
+  return name.normalize('NFKD').replace(/\p{Mark}/gu, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^[^a-z]+/, '').slice(0, 40).replace(/-+$/, '');
+}
+
+function suggestBrandId(name, id) {
+  let edited = false;
+  id.addEventListener('input', () => { edited = id.value !== ''; });
+  name.addEventListener('input', () => {
+    if (!edited) id.value = suggestedBrandId(name.value);
+  });
+}
+
+function browserTimezone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function openSettings(message = '') {
+  showPanel('settings', null, 'Settings');
+  const context = get('drawer-object');
+  const controls = node('div', null, 'actions');
+  if (state.settingsEnabled) {
+    const addBrand = button('Add brand', () => openBrandForm(), 'primary');
+    addBrand.id = 'add-brand';
+    controls.append(addBrand);
+  }
+  const federation = button('Connected Postbox instances', openFederation);
+  federation.id = 'federation';
+  controls.append(federation);
+  context.append(controls);
+  if (message) {
+    const feedback = node('p', message, 'notice');
+    feedback.setAttribute('role', 'status');
+    context.append(feedback);
+  }
+  const brands = node('section', null, 'catalog-section');
+  brands.append(node('h3', 'Brands'));
+  if (!state.settingsEnabled) {
+    brands.append(node('p', 'Manage brands through this installation’s configuration.', 'subtle'));
+  }
+  for (const brand of state.brands) {
+    const row = node('article', null, 'account-card');
+    row.append(brandIdentity(brand), node('p', brand.id + ' · ' + brand.timezone, 'subtle'),
+      node('p', brand.overview === false ? 'Separate from Overview' : 'Included in Overview', 'subtle'));
+    if (state.settingsEnabled) {
+      const actions = node('div', null, 'actions');
+      const edit = button('Edit brand', () => openBrandForm(brand));
+      edit.dataset.editBrand = brand.id;
+      edit.setAttribute('aria-label', 'Edit brand ' + brand.name);
+      actions.append(edit);
+      row.append(actions);
+    }
+    brands.append(row);
+  }
+  context.append(brands);
+}
+
+function openBrandForm(brand) {
+  showPanel('settings', null, brand ? 'Edit brand' : 'Add brand');
+  get('drawer-object').append(button('← Settings', () => openSettings(), 'catalog-back'));
+  const { form, finish } = makeForm('Save brand', () => {
+    const payload = { id: id.value, name: name.value.trim(), timezone: timezone.value.trim(), overview: overview.checked };
+    if (brand) payload.edit = true;
+    write('/brands', payload, ({ brand: saved }) => openSettings(saved.name + ' saved.'));
+  });
+  const name = textField(form, 'settings-brand-name', 'Brand name', 80, { value: brand?.name || '' });
+  const id = textField(form, 'settings-brand-id', 'Brand ID', 40, { value: brand?.id || '' });
+  id.pattern = '[a-z](?:[a-z0-9]|-){0,39}';
+  id.spellcheck = false;
+  id.readOnly = !!brand;
+  if (!brand) suggestBrandId(name, id);
+  const timezone = textField(form, 'settings-brand-timezone', 'Brand timezone', 80, { value: brand?.timezone || browserTimezone() });
+  timezone.spellcheck = false;
+  const label = node('label', null, 'check-row');
+  const overview = node('input');
+  overview.id = 'settings-brand-overview';
+  overview.type = 'checkbox';
+  overview.checked = brand?.overview !== false;
+  label.append(overview, node('span', 'Include in Overview'));
+  form.append(label);
+  finish();
+  name.focus();
+}
+
+async function openFederation() {
+  showPanel('federation', null, 'Connected Postbox instances');
+  const view = panel;
+  const context = get('drawer-object');
+  const actions = node('div', null, 'actions');
+  actions.append(button('← Settings', () => openSettings()), button('Refresh summaries', openFederation));
+  const results = node('div', 'Loading summaries…', 'catalog-section');
+  results.setAttribute('aria-live', 'polite');
+  context.append(actions, results);
+  try {
+    const { peers } = await api('/federation');
+    if (panel !== view || !get('drawer').open) return;
+    results.replaceChildren();
+    if (!peers.length) {
+      results.append(node('p', 'No instances configured. Add peers on the server to see their read-only brand summaries.', 'empty'));
+    }
+    for (const peer of peers) {
+      const card = node('section', null, 'account-card');
+      card.append(node('h3', peer.name));
+      if (peer.error) card.append(node('p', peer.error, 'error'));
+      else if (!peer.brands.length) card.append(node('p', 'No brands available.', 'subtle'));
+      else for (const brand of peer.brands) {
+        const group = node('div', null, 'catalog-row');
+        const counts = node('div', null, 'peer-counts');
+        counts.append(badge(brand.due + ' due', brand.due ? 'attention' : ''),
+          badge(brand.review + ' in review', brand.review ? 'review' : ''), badge(brand.gaps + ' gaps'),
+          badge(brand.uncertain + ' to reconcile', brand.uncertain ? 'attention' : ''));
+        group.append(node('strong', brand.name), counts);
+        card.append(group);
+      }
+      results.append(card);
+    }
+  } catch (error) {
+    if (panel !== view || !get('drawer').open) return;
+    results.replaceChildren();
+    drawerError(error.message || 'Could not load the instance summaries.');
+  }
+}
+
+function openProviderToken(account, clearing = false) {
+  const path = '/accounts/' + encodeURIComponent(account.id) + '/token';
+  const { form, finish } = catalogForm(clearing ? 'Clear provider token' : 'Provider token', clearing ? 'Clear token' : 'Save token', () => {
+    const value = clearing ? null : input.value.trim();
+    if (input) input.value = '';
+    if (!clearing && !value) {
+      drawerError('Enter a provider token.');
+      return;
+    }
+    write(path, { token: value }, () => manageChannels(clearing ? 'Server token cleared.' : 'Server token saved.'));
+  });
+  const hint = clearing
+    ? 'Remove the saved token for ' + account.name + '? Discovery and Buffer handoff require an active token.'
+    : 'Enter a token for ' + account.name + '. Postbox stores it on the server and never displays its value.';
+  form.append(node('p', hint, 'subtle'));
+  const input = clearing ? null : field(form, 'provider-token', 'New token', node('input'));
+  if (input) {
+    input.type = 'password';
+    input.autocomplete = 'off';
+    input.required = true;
+  }
+  finish();
+  if (!clearing && account.tokenSource === 'file') {
+    const clear = button('Clear saved token', () => openProviderToken(account, true));
+    clear.id = 'clear-provider-token';
+    form.append(clear);
+  }
+}
+
+async function signIn(value) {
   if (reading) return;
-  const input = get('token');
-  token = input.value.trim();
-  input.value = '';
+  token = value;
   get('signin-error').textContent = '';
   try {
     await refresh();
@@ -916,9 +1073,95 @@ get('signin-form').addEventListener('submit', async (event) => {
   } catch (error) {
     token = '';
     get('signin-error').textContent = error.message || 'Could not sign in.';
-    input.focus();
+    get('token').focus();
+  }
+}
+
+get('signin-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const input = get('token');
+  const value = input.value.trim();
+  input.value = '';
+  signIn(value);
+});
+
+const setupForm = get('setup-form');
+const setupError = get('setup-error');
+suggestBrandId(get('setup-name'), get('setup-id'));
+get('setup-timezone').value = browserTimezone();
+
+async function checkSetup() {
+  try {
+    const { required } = await api('/setup/status');
+    if (!required || token || state) return;
+    get('signin').hidden = true;
+    get('token').value = '';
+    get('setup').hidden = false;
+    get('setup-code').focus();
+  } catch {
+    // Older servers can still accept tokens through the normal sign-in form.
+  }
+}
+
+setupForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const submit = setupForm.querySelector('button');
+  if (submit.disabled) return;
+  const code = get('setup-code');
+  const payload = {
+    code: code.value.trim(),
+    id: get('setup-id').value,
+    name: get('setup-name').value.trim(),
+    timezone: get('setup-timezone').value.trim(),
+  };
+  code.value = '';
+  submit.disabled = true;
+  setupError.textContent = '';
+  try {
+    const result = await api('/setup', payload);
+    if (typeof result.token !== 'string' || !result.token) throw new Error('Postbox did not return an owner token.');
+    setupForm.reset();
+    setupForm.hidden = true;
+    get('setup-token').value = result.token;
+    get('setup-reveal').hidden = false;
+    get('setup-token').focus();
+  } catch (error) {
+    setupError.textContent = error.message || 'Could not set up Postbox.';
+    code.focus();
+  } finally {
+    submit.disabled = false;
   }
 });
+
+get('setup-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(get('setup-token').value);
+    get('setup-copy').textContent = 'Copied';
+  } catch {
+    setupError.textContent = 'Clipboard unavailable. Select and copy the owner token.';
+  }
+});
+
+get('setup-saved').addEventListener('change', () => {
+  get('setup-finish').disabled = !get('setup-saved').checked;
+});
+
+get('setup-finish').addEventListener('click', () => {
+  if (!get('setup-saved').checked) return;
+  const input = get('setup-token');
+  const ownerToken = input.value;
+  input.value = '';
+  setupError.textContent = '';
+  get('setup-copy').textContent = 'Copy token';
+  get('setup-saved').checked = false;
+  get('setup-finish').disabled = true;
+  get('setup-reveal').hidden = true;
+  get('setup').hidden = true;
+  get('signin').hidden = false;
+  signIn(ownerToken);
+});
+
+checkSetup();
 
 get('sign-out').addEventListener('click', () => {
   token = '';
@@ -942,6 +1185,7 @@ get('sign-out').addEventListener('click', () => {
   get('token').focus();
 });
 
+get('settings').addEventListener('click', () => openSettings());
 get('manage-channels').addEventListener('click', () => manageChannels());
 get('brand-filter').addEventListener('change', render);
 get('view-all-brands').addEventListener('click', () => {
@@ -964,4 +1208,9 @@ get('close-drawer').addEventListener('click', () => get('drawer').close());
 get('drawer').addEventListener('cancel', (event) => {
   if (writing) event.preventDefault();
 });
-get('drawer').addEventListener('close', () => { if (!get('drawer').open) panel = undefined; });
+get('drawer').addEventListener('close', () => {
+  if (get('drawer').open) return;
+  panel = undefined;
+  const providerToken = get('provider-token');
+  if (providerToken) providerToken.value = '';
+});

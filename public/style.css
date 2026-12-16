@@ -166,3 +166,16 @@ dialog::backdrop { background: #28201970; }
 .account-card ul { margin: .25rem 0; padding-left: 1.2rem; }
 .account-card code { overflow-wrap: anywhere; }
 .catalog-back { justify-self: start; }
+
+.setup { max-width: 36rem; }
+.setup-command {
+  display: block; overflow-wrap: anywhere; background: var(--paper);
+  border: 1px solid var(--line); border-radius: 6px; padding: .6rem .75rem;
+}
+#setup-reveal { display: grid; gap: .65rem; margin-top: 1rem; }
+#setup-reveal .notice { margin: 0; }
+#setup-token { width: 100%; min-height: 3.75rem; font-family: monospace; resize: vertical; }
+#setup-finish { justify-self: start; }
+.check-row { display: flex; align-items: baseline; gap: .5rem; }
+form .check-row input { width: auto; }
+.peer-counts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .35rem; }

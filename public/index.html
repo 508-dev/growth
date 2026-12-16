@@ -17,6 +17,32 @@
     <div id="account" class="account" hidden><span id="identity"></span><button id="sign-out" type="button">Sign out</button></div>
   </header>
   <main>
+    <section id="setup" class="signin setup" aria-labelledby="setup-title" hidden>
+      <p class="eyebrow">First-run setup</p>
+      <h1 id="setup-title">Set up Postbox</h1>
+      <form id="setup-form">
+        <p class="subtle">Generate a setup code on the host, then add your first brand.</p>
+        <code class="setup-command">docker compose exec app node cli.mjs setup-code</code>
+        <label for="setup-code">Setup code</label>
+        <input id="setup-code" type="password" autocomplete="off" required>
+        <label for="setup-name">Brand name</label>
+        <input id="setup-name" required>
+        <label for="setup-id">Brand ID</label>
+        <input id="setup-id" pattern="[a-z](?:[a-z0-9]|-){0,39}" maxlength="40" required spellcheck="false">
+        <label for="setup-timezone">Brand timezone</label>
+        <input id="setup-timezone" placeholder="Europe/London" required spellcheck="false">
+        <button class="primary">Set up Postbox</button>
+      </form>
+      <div id="setup-reveal" hidden>
+        <p class="notice">Save your owner token somewhere secure. Postbox shows it only once.</p>
+        <label for="setup-token">Owner token</label>
+        <textarea id="setup-token" rows="2" readonly spellcheck="false"></textarea>
+        <div class="actions"><button id="setup-copy" type="button">Copy token</button></div>
+        <label class="check-row"><input id="setup-saved" type="checkbox"> I’ve saved my owner token.</label>
+        <button id="setup-finish" class="primary" type="button" disabled>Continue to Postbox</button>
+      </div>
+      <p id="setup-error" class="error" role="alert"></p>
+    </section>
     <section id="signin" class="signin" aria-labelledby="signin-title">
       <p class="eyebrow">Social media</p>
       <h1 id="signin-title">Plan your social posts.</h1>
@@ -30,7 +56,7 @@
     <div id="workspace" hidden>
       <section class="intro" aria-labelledby="week-title">
         <div><p class="eyebrow">Social media</p><h1 id="week-title">This week’s posts</h1><p id="week-range" class="subtle"></p></div>
-        <div class="toolbar"><label class="brand-control" for="brand-filter">Brand<select id="brand-filter"></select></label><button id="manage-channels" type="button" hidden>Channels</button><button id="refresh" type="button">Refresh</button><button id="new-idea" class="primary" type="button">＋ New idea</button></div>
+        <div class="toolbar"><label class="brand-control" for="brand-filter">Brand<select id="brand-filter"></select></label><button id="manage-channels" type="button" hidden>Channels</button><button id="settings" type="button" hidden>Settings</button><button id="refresh" type="button">Refresh</button><button id="new-idea" class="primary" type="button">＋ New idea</button></div>
       </section>
       <div id="overview-note" class="overview-note subtle" hidden><span id="overview-note-text"></span><button id="view-all-brands" type="button">View all</button></div>
       <p id="workspace-message" class="notice" role="status" hidden></p>
