@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,9 @@ import { chromium } from 'playwright-core';
 import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
+import { createAdmin } from '../admin.mjs';
+
+let fixtureNumber = 0;
 
 async function desk(t, { sendBuffer, discover, separate = false, timers = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
@@ -15,19 +18,24 @@ async function desk(t, { sendBuffer, discover, separate = false, timers = false 
   if (separate) config.brands[0].overview = false;
   if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
   const token = provision(config, 'owner', 'owner', []);
+  const reader = provision(config, 'peer', 'reader', ['tide']);
   const dbPath = join(dir, 'test.sqlite');
+  const databaseUrl = process.env.POSTBOX_BROWSER_CLUSTER
+    ? new URL('/browser_' + ++fixtureNumber, process.env.POSTBOX_BROWSER_CLUSTER).href : undefined;
   const now = new Date('2030-06-03T17:00:00Z');
-  await seedDemo({ config, dbPath, token, now });
-  const app = createApp({ config, dbPath, sendBuffer, discover, clock: () => now });
+  await seedDemo({ config, dbPath, databaseUrl, token, now });
+  const admin = createAdmin({ dir, config });
+  const app = await createApp({ config, admin, dbPath, databaseUrl, sendBuffer, discover, clock: () => now });
+  let browser;
   t.after(async () => {
+    await browser?.close();
     await new Promise(resolve => app.server.close(resolve));
-    app.close();
+    await app.close();
     await rm(dir, { recursive: true });
   });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
+  browser = await chromium.launch();
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1024 },
     locale: 'en-US', timezoneId: 'Asia/Tokyo',
@@ -52,8 +60,34 @@ async function desk(t, { sendBuffer, discover, separate = false, timers = false 
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
   t.after(() => assert.deepEqual(errors, []));
-  return { page, now, capture, token };
+  return { page, now, capture, token, reader, dir };
 }
+
+test('owner sees only the remote brands permitted by the peer reader', async t => {
+  const home = await desk(t);
+  const peer = await desk(t);
+  const file = join(home.dir, 'peers.json');
+  const previous = process.env.POSTBOX_PEERS_FILE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.POSTBOX_PEERS_FILE;
+    else process.env.POSTBOX_PEERS_FILE = previous;
+  });
+  process.env.POSTBOX_PEERS_FILE = file;
+  const origin = peer.page.url();
+  await writeFile(file, JSON.stringify([
+    { name: 'Harbour studio', origin, token: peer.reader },
+    { name: 'Mountain studio', origin, token: home.reader },
+  ]), { mode: 0o600 });
+  const { page, capture } = home;
+  await page.click('#settings');
+  await page.click('#federation');
+  await page.getByText(/Summary unavailable/).waitFor();
+  const panel = await page.innerText('#drawer-object');
+  assert.match(panel, /Tide Atlas/);
+  assert.doesNotMatch(panel, /Fern & Fold/);
+  assert.ok(!panel.includes(peer.reader));
+  await capture('federation');
+});
 
 test('owner plans, approves and hands off a manual idea in the browser', async t => {
   const { page, capture } = await desk(t);
@@ -182,7 +216,11 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
   });
   const sent = [];
   const { page, capture } = await desk(t, {
-    discover: async ({ remoteId }) => {
+    discover: async ({ provider, remoteId, token }) => {
+      if (provider === 'metricool') {
+        if (token !== 'fixture-' + remoteId) throw new Error('Wrong profile');
+        return [{ id: remoteId + '0', name: remoteId === '123' ? 'Print shop' : 'Harbour walks', network: null }];
+      }
       if (remoteId !== 'org-harbour') throw new Error('Unavailable');
       return [{ id: 'bay', name: '@tideatlas', network: 'threads' }];
     },
@@ -206,7 +244,29 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
     assert.ok((await page.innerText('#drawer-object')).includes(variable));
   }
   await add('buffer', 'harbour', 'Harbour desk', 'org-harbour');
-  await add('metricool', 'print', 'Print studio', '123');
+  for (const [id, name, remoteId, brand] of [
+    ['print', 'Print studio', '123', 'fern'], ['walks', 'Walking tours', '456', 'tide'],
+  ]) {
+    await add('metricool', id, name, remoteId);
+    await page.click('[data-account-token="' + id + '"]');
+    await page.fill('#provider-token', 'fixture-' + remoteId);
+    await confirm();
+    await page.getByText('Server token saved.').waitFor();
+    await page.click('[data-discover-account="' + id + '"]');
+    await page.locator('#drawer-object .notice').filter({ hasText: /Discovered/ }).waitFor();
+    await page.click('#add-destination');
+    await page.selectOption('#destination-brand', brand);
+    await page.fill('#destination-name', name + ' posts');
+    await page.selectOption('#destination-network', 'linkedin');
+    await page.selectOption('#destination-account', id);
+    assert.deepEqual(await page.locator('#destination-target option').evaluateAll(
+      options => options.map(option => option.value)), ['', remoteId + '0']);
+    await page.selectOption('#destination-target', remoteId + '0');
+    await page.getByText(/Manual handoff only\./).first().waitFor();
+    if (brand === 'tide') await capture('metricool');
+    await confirm();
+    await page.waitForSelector('#add-destination');
+  }
   const other = 'POSTBOX_BUFFER_ISLANDS';
   const previousOther = process.env[other];
   process.env[other] = 'mock-islands';
@@ -234,6 +294,8 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
   await capture('accounts');
   await page.click('#close-drawer');
   await page.locator('#ideas .card').filter({ hasText: 'Fare alert' }).click();
+  assert.match(await page.innerText('#draft-channel'), /Walking tours posts.*Metricool manual.*Harbour walks/);
+  assert.doesNotMatch(await page.innerText('#draft-channel'), /Print studio posts/);
   const option = page.locator('#draft-channel option').filter({ hasText: 'Ferry updates' });
   await page.selectOption('#draft-channel', await option.getAttribute('value'));
   await page.fill('#draft-text', `Northbay for the weekend? The midweek ferry is back at $84 round trip. ⛴️

@@ -3,5 +3,14 @@ data/
 .env*
 *.sqlite*
 *.db*
+*.key
+*.dump
+config.json
+config.json.new
+provider-tokens/
+peers.json
+setup-code*.json
+postgres.enabled
+service.lock
 .context/
 .DS_Store

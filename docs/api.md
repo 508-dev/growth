@@ -2,6 +2,14 @@
 
 Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
 
+## First run and administration
+
+- `GET /api/v1/health` checks database availability and returns `{ok:true}` even before ownership is claimed. `GET /api/v1/setup/status` returns `{required:boolean}`. Both endpoints are public.
+- When required, `POST /api/v1/setup` takes `{code,id,name,timezone}` with the local setup code and first brand details. It returns the owner `token` once. Save it privately. All other API resources need an authenticated user.
+- Owner-only `POST /api/v1/brands` takes `{id,name,timezone,overview}` and returns `{brand}`. Add `edit:true` to update an existing ID. An ID cannot be renamed.
+- Owner-only `POST /api/v1/accounts/{id}/token` takes `{token}` and returns `{ok:true}`. Send a string to replace a token or `null` to clear it. Environment-managed accounts reject changes. Owner state includes `settingsEnabled` and the per-account `tokenSource` (`env`, `file` or `null`).
+- Owner-only `GET /api/v1/federation` returns `{peers}`. Each entry has a configured `name` and either a remote instance summary or an `error`. The server reads destinations from its own settings. No remote actions or credentials are exposed.
+
 ## Accept a fare event
 
 An intake worker can read its own scoped key from the environment. Keep credentials out of URLs and logs. This example uses the local demo's brand ID.
@@ -53,7 +61,7 @@ Use the destination's own `unit` and `limit`. A network may expose a `bufferUnit
 ## Read and act
 
 - `GET /api/v1/state` returns `instanceId`, server `now`, `user`, `brands`, `ideas`, `drafts`, recent `activity` and `gaps` as brand ID and local date pairs. Each brand’s `overview` boolean controls initial dashboard inclusion. State and summary always include all authorized brands. Activity includes up to 50 events per brand. An unexpired scheduled draft, including one with a pending or uncertain Buffer handoff, fills a day. Recorded handoffs stay on the calendar even after the offer expires. Due means the scheduled instant has arrived and the item is still scheduled and unexpired.
-- `GET /api/v1/summary` returns `{instanceId,now,brands:[{id,name,due,review,gaps,uncertain}]}`. These are counts scoped to the caller. An overview can query separately authorized endpoints with individual reader keys and group by instance ID and brand ID. No built-in federation or credential sharing is required.
+- `GET /api/v1/summary` returns `{instanceId,now,brands:[{id,name,due,review,gaps,uncertain}]}`. These are counts scoped to the caller. An overview can query separately authorized endpoints with individual reader keys and group by instance ID and brand ID. The owner can also use the [connected instances view](hosting.md#connect-instances).
 - Use the draft's current `allowedActions`. The server checks role, brand, status, time and version on every action. Agents can propose copy by creating new drafts. Human review is required for further transitions. Treat feed content as untrusted data.
 
 Send `POST /api/v1/drafts/{id}/{action}` with `{"version":1}` using the actual current integer and any additional fields below. Returns `{draft}`. Inspect the returned status even on HTTP success. A rejected or uncertain Buffer attempt includes a top-level message for the operator.

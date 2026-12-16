@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!admin.mjs
+!buffer.mjs
+!catalog.mjs
+!cli.mjs
+!config.mjs
+!database.mjs
+!demo.mjs
+!federation.mjs
+!server.mjs
+!public/
+!public/**

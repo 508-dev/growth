@@ -19,8 +19,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build container
-        run: docker buildx build --file Dockerfile --platform linux/amd64 --load --tag postbox:smoke .
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npx --no-install playwright-core install --with-deps chromium
+      - name: Fetch pinned PostgreSQL image
+        run: docker compose pull db
+      - run: npm run test:postgres
+      - run: npm run test:compose
 
   publish:
     if: >-
@@ -59,11 +68,6 @@ jobs:
             echo "revision=$revision"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
-      - name: Set up ARM64 emulation
-        if: steps.release.outputs.revision != ''
-        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
-        with:
-          platforms: arm64
       - name: Sign in to GHCR
         if: steps.release.outputs.revision != ''
         env:

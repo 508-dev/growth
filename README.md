@@ -6,11 +6,31 @@ Collect ideas from your team or an [automated feed](docs/api.md). Write a versio
 
 ![A week at two fictional brands, with open days, a fare alert and a draft awaiting review](docs/images/week.png)
 
-## Try Postbox
+## Start with Docker Compose and PostgreSQL
 
-Use Node.js 22.23 or a current LTS with built-in SQLite. The app has no runtime package dependencies. Node 22 may print an experimental SQLite warning.
+From a checkout with Docker and the Compose plugin, run
 
 ```sh
+docker compose up --build --wait
+docker compose exec app node cli.mjs setup-code
+```
+
+Open [Postbox](http://127.0.0.1:3080) on the Docker host. Paste the code into [first-run setup](docs/images/setup.png), confirm the brand ID and timezone, and save the owner token in your password manager. The setup code expires in 15 minutes. Run the command again if it expires or five attempts fail. No social account is required.
+
+Compose creates a private PostgreSQL 17 database and generates its passwords. Only the app port is published, on loopback. Keep the database, connection and configuration volumes together. **Do not run `docker compose down -v` on a real installation.** This deletes the volumes.
+
+- Open [Settings](docs/images/brands.png) to add brands, edit names and timezones or keep a busy brand separate.
+- Use **Channels** for manual destinations or optional Buffer and Metricool connections.
+- Open **New idea** to create your first post. Your access token stays in browser memory until sign-out or reload.
+
+See the [hosting guide](docs/hosting.md) for Coolify, frequent releases, backups, recovery, migration from SQLite and [read-only federation](docs/images/federation.png).
+
+## Try fictional data from source
+
+Use Node.js 22.23+ or Node 24. The demo uses local SQLite. Run in a fresh checkout without database environment variables.
+
+```sh
+npm ci --ignore-scripts
 node cli.mjs init --demo
 npm start
 ```
@@ -24,9 +44,9 @@ Open [Postbox](http://127.0.0.1:3080). Move the access key from `data/owner.key`
 
 A schedule is a reminder. Postbox never posts, sends email, or verifies publication. Reminders live in the dashboard. Each brand has its own rolling seven days, which can span eight dates in the combined view. [See the phone layout](docs/images/mobile.png).
 
-## Start a private instance
+## Provision users from source
 
-Run from the checkout in a private account. Choose a **new** data directory. The demo above uses `data` by default.
+For scripted setup, install dependencies as above and choose a **new** data directory. Set `DATABASE_URL` for PostgreSQL. Without it, native development uses SQLite. The Docker image requires PostgreSQL. Stop the server before offline CLI changes.
 
 ```sh
 export POSTBOX_DATA="$HOME/.postbox"
@@ -37,7 +57,7 @@ node cli.mjs add overview reader tide
 npm start
 ```
 
-Each user gets a separate `<user>.key` file. Transfer it privately and remove the file. Keep the directory private. Only the SHA-256 hashes of randomly generated keys are needed at runtime.
+Each user gets a separate `<user>.key` file. Transfer it privately and remove the file. Keep the directory private. Postbox uses SHA-256 hashes to verify these user keys.
 
 | Role | Access |
 | --- | --- |
@@ -46,29 +66,29 @@ Each user gets a separate `<user>.key` file. Transfer it privately and remove th
 | agent | Assigned brands, read state and create ideas and new drafts |
 | reader | Only summary counts for assigned brands |
 
-Stop the process before changing configuration. In `$POSTBOX_DATA/config.json`, add a brand to `brands` with a unique permanent ID, display name and IANA timezone, for example `{"id":"fern","name":"Fern & Fold","timezone":"Europe/London"}`. Use comma-separated IDs like `tide,fern` with `add`, or edit an existing user's `brandIds`. Keep the single owner. Remove a collaborator's user entry to revoke their key. Restart for changes to take effect. Never reuse a brand ID for a different business.
+Settings changes apply immediately. Stop the process before editing configuration files directly. In `$POSTBOX_DATA/config.json`, add a brand to `brands` with a unique permanent ID, display name and IANA timezone, for example `{"id":"fern","name":"Fern & Fold","timezone":"Europe/London"}`. Use comma-separated IDs like `tide,fern` with `add`, or edit an existing user's `brandIds`. Keep the single owner. Remove a collaborator's user entry to revoke their key. Restart for changes to take effect. Never reuse a brand ID for a different business.
 
 - Run one process per data directory on a local filesystem. Back up the whole directory while stopped, including SQLite side files. Protect backups like the original. Keep the database and its config together.
 - For an independent business use a fresh directory, separate OS access, keys, provider settings and `PORT`. Use a distinct summary reader for each authorized instance. [API v1](docs/api.md) describes the read model.
-- The service listens on IPv4 loopback. For remote use, put an authenticated HTTPS reverse proxy in front, restrict network access, rate limit requests and keep authorization headers and bodies out of logs. This first release targets small trusted teams. State snapshots include all accessible copy and the last 50 draft events per brand.
+- Native startup listens on IPv4 loopback by default. For remote use, put an authenticated HTTPS reverse proxy in front, restrict network access, rate limit requests and keep authorization headers and bodies out of logs. This first release targets small trusted teams. State snapshots include all accessible copy and the last 50 draft events per brand.
 
 ## Upgrade from Growth
 
-Stop the server and back up the entire data directory. Start Postbox with the same directory and existing access keys. Skip `init` on upgrades.
+Stop the server and back up the entire data directory. For native SQLite, start Postbox with the same directory and existing access keys. To switch to PostgreSQL, [import the stopped database first](docs/hosting.md#move-from-sqlite). Skip `init` on upgrades.
 
 - Set `POSTBOX_DATA` to your existing path or keep `GROWTH_DATA`. The default is still `data/`.
-- Postbox opens an existing `growth.sqlite` in place. New instances use `postbox.sqlite`. If both files exist, startup stops so you can verify which database belongs with your configuration.
+- Postbox opens an existing `growth.sqlite` in place. New SQLite instances use `postbox.sqlite`. If both files exist, startup stops so you can verify which database belongs with your configuration.
 - Named accounts use `POSTBOX_BUFFER_…` and `POSTBOX_METRICOOL_…`. Existing `GROWTH_` variables still work when the corresponding new variable is unset. An explicitly blank new token disables that account's provider access. The API routes and account IDs are unchanged.
 
 ### Rolling back to Growth
 
-Stop Postbox and take a separate backup of the current directory first. Growth only reads `GROWTH_DATA` and `growth.sqlite`. Starting it against a Postbox-only database can create an empty second store. Keep new Postbox installations on Postbox.
+Growth cannot open PostgreSQL. For SQLite, stop Postbox and take a separate backup of the current directory first. Growth only reads `GROWTH_DATA` and `growth.sqlite`. Starting it against a Postbox-only database can create an empty second store. Keep new Postbox installations on Postbox.
 
 For an upgraded installation, point `GROWTH_DATA` at the original directory with the existing `growth.sqlite`, configuration and SQLite side files. If both database names exist, keep the service offline until you identify the authoritative copy and reconcile any later work. Remove or revoke legacy provider tokens for disabled accounts before restart. Growth ignores blank `POSTBOX_` overrides. Verify drafts, approvals and outstanding handoffs before reopening access.
 
 ## Keep a busy brand separate
 
-Set `overview` to `false` on that brand in `config.json` and restart. By default every brand is included.
+In Settings, edit the brand and clear **Include in Overview**. The equivalent entry in `config.json` is shown below. By default every brand is included.
 
 ```json
 { "id": "tide", "name": "Tide Atlas", "timezone": "America/Los_Angeles", "overview": false }
@@ -80,12 +100,12 @@ This is a shared display preference. Permissions and API results stay the same. 
 
 ## Add destinations and provider accounts
 
-An owner can open [**Channels**](docs/images/accounts.png) and choose **Add destination** as often as needed. For example, give one brand two newsletters and three community groups. Choose **Custom** for another manual workflow. Use distinct names within a brand. Each draft keeps its original destination. Archive an incorrect mapping and make a new one. Archiving a mapping in Postbox leaves the provider connection unchanged.
+An owner can open [**Channels**](docs/images/accounts.png) and choose **Add destination** as often as needed. For example, give one brand two newsletters and three community groups. Choose **Custom** for another manual workflow. Use distinct names within a brand. Each draft keeps its original destination. Archive an incorrect mapping and make a new one. Archiving a mapping leaves the provider connection unchanged. Archiving an account removes its saved token file. Revoke the token at the provider separately.
 
 To use a provider account you already manage, follow these steps for each independent account.
 
 1. Choose **Add provider account**. Enter a short local ID, a display name and either a Buffer organization ID and plan or a Metricool user ID. This saves a local profile. It does not connect a social network or purchase a plan.
-2. Set the server environment variable shown for that profile and restart Postbox. For example, a Buffer profile named `harbour` uses `POSTBOX_BUFFER_HARBOUR`. A Metricool profile named `print` uses `POSTBOX_METRICOOL_PRINT`. Keep keys out of config files, screens and source control. A configured key still needs the right provider permissions.
+2. Choose [**Set token**](docs/images/provider-token.png). This saves a private file on the server and takes effect immediately. Alternatively, set the server environment variable shown for that profile and restart Postbox. Environment variables take precedence. For example, a Buffer profile named `harbour` uses `POSTBOX_BUFFER_HARBOUR`. A Metricool profile named `print` uses `POSTBOX_METRICOOL_PRINT`. Keep keys out of config files, screens and source control. A configured key still needs the right provider permissions.
 3. Choose **Discover targets** to request the current list. Postbox saves the matching names and IDs locally. Refresh discovery after provider changes. Only the owner can browse the account list. Authorized collaborators see the account and target labels for their brand's mapped destinations.
 4. In **Add destination**, choose the brand, network, account and target. Select that destination when creating a new draft. Verify the destination before approving.
 
@@ -119,15 +139,18 @@ A destination may specify a tighter limit. The editor also caps copy at 8,000 UT
 
 ### Metricool
 
-Metricool accounts support manual handoff with an optional [read-only brand lookup](https://help.metricool.com/basic-guide-for-api-integration-r97af). Select a discovered brand or use the account label alone. API access depends on the [Metricool plan](https://help.metricool.com/plans-add-ons-and-api-access-explained-xux1u). MCP access is separate. Postbox makes no Metricool write calls.
+Metricool accounts support manual handoff with an optional [read-only brand lookup](https://help.metricool.com/basic-guide-for-api-integration-r97af). [Select a discovered brand](docs/images/metricool.png) or use the account label alone. API access depends on the [Metricool plan](https://help.metricool.com/plans-add-ons-and-api-access-explained-xux1u). MCP access is separate. Postbox makes no Metricool write calls.
 
 ## Verify
 
 ```sh
-npm test
 npm ci --ignore-scripts
+npm test
 npx --no-install playwright-core install chromium
 npm run test:browser
+docker compose pull db
+npm run test:postgres
+npm run test:compose
 ```
 
-The browser test starts a temporary loopback server, exercises the workflow in Chromium and closes it. Set `POSTBOX_SCREENSHOTS=1` to regenerate the fictional screenshots. No provider account is required.
+The last three commands need Docker. The PostgreSQL suite uses a disposable database for migration, recovery and Chromium tests. The Compose suite builds the local image, tests first-run setup, confirms backup and restart behavior, and removes its isolated project. The browser test starts a temporary loopback server, exercises the workflow in Chromium and closes it. Set `POSTBOX_SCREENSHOTS=1` to regenerate the fictional screenshots. No provider account is required.

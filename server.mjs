@@ -108,8 +108,8 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export async function createApp({ dbPath, databaseUrl, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
-  const db = await openDatabase({ dbPath, databaseUrl, instanceId: config.instanceId });
+export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
+  const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
   const sql = query => db.prepare(query);
   const log = (id, action, actor, at) => sql(
