@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { newInstance, provision, validate, demoBrands } from '../config.mjs';
+import { createApp } from '../server.mjs';
+
+test('the demo and a scoped collaborator survive a database reopen', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'growth-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
+    env: { GROWTH_DATA: data }, stdio: 'pipe',
+  });
+  run('init', '--demo');
+  assert.throws(() => run('init', '--demo'));
+  run('add', 'copydesk', 'editor', 'fern');
+  const read = file => readFileSync(join(data, file), 'utf8').trim();
+  const config = JSON.parse(read('config.json'));
+  assert.equal(statSync(join(data, 'owner.key')).mode & 0o077, 0);
+  assert.ok(!read('config.json').includes(read('owner.key')));
+  const app = createApp({ dbPath: join(data, 'growth.sqlite'), config });
+  app.server.listen(0, '127.0.0.1');
+  await once(app.server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => app.server.close(resolve));
+    app.close();
+  });
+  const state = async name => {
+    const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/v1/state`, {
+      headers: { Authorization: 'Bearer ' + read(name + '.key') },
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const owner = await state('owner');
+  assert.equal(owner.drafts.length, 7);
+  assert.equal(owner.drafts.filter(d => d.due).length, 1);
+  const editor = await state('copydesk');
+  assert.deepEqual(editor.brands.map(b => b.id), ['fern']);
+  assert.equal(editor.drafts.length, 3);
+});
+
+test('reject missing or ambiguous user scopes, brands and provider mappings', () => {
+  const config = newInstance(structuredClone(demoBrands));
+  provision(config, 'owner', 'owner', []);
+  assert.throws(() => provision(structuredClone(config), 'writer', 'agent', []));
+  assert.throws(() => provision(structuredClone(config), 'writer', 'agent', ['absent']));
+  assert.throws(() => provision(structuredClone(config), '../file', 'editor', ['fern']));
+  config.brands[0].buffer = config.brands[1].buffer = { threads: 'same' };
+  assert.throws(() => validate(config), /target/);
+  config.brands[0].timezone = 'Nowhere';
+  assert.throws(() => validate(config), /timezone/);
+});
+
+test('a second server cannot recover pending work while the first is running', async t => {
+  const { spawn } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'growth-lock-'));
+  const env = { GROWTH_DATA: join(dir, 'data'), PORT: '0' };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync(process.execPath, ['cli.mjs', 'init', 'press', 'Small Press', 'UTC'], { env, stdio: 'pipe' });
+  const child = spawn(process.execPath, ['cli.mjs', 'serve'], { env });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill();
+      await exit;
+    }
+  });
+  await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+  assert.throws(() => execFileSync(process.execPath, ['cli.mjs', 'serve'], {
+    env, stdio: 'pipe', timeout: 5000,
+  }), /Cannot lock data directory/);
+});
