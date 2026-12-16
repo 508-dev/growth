@@ -7,27 +7,16 @@ const slug = /^[a-z][a-z0-9-]{0,31}$/;
 const tokenSuffix = ({ provider, id }) => `${provider}_${id.replaceAll('-', '_')}`.toUpperCase();
 const variable = account => `POSTBOX_${tokenSuffix(account)}`;
 
-function accountToken(account) {
-  const suffix = tokenSuffix(account);
-  return (process.env[`POSTBOX_${suffix}`] ?? process.env[`GROWTH_${suffix}`])?.trim();
-}
-
 // Only the owner can mutate this catalog. Provider credentials never enter SQLite.
-export function createCatalog({ db, config, discover = discoverTargets, HttpError }) {
+export function createCatalog({ db, config, admin, discover = discoverTargets, HttpError }) {
   const sql = query => db.prepare(query);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS accounts (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, plan TEXT,
-      remoteId TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, targets TEXT NOT NULL DEFAULT '[]'
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS active_account ON accounts(provider,remoteId) WHERE archived=0;
-    CREATE TABLE IF NOT EXISTS destinations (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, brandId TEXT NOT NULL, network TEXT NOT NULL,
-      accountId TEXT REFERENCES accounts(id), targetId TEXT, targetName TEXT, maxLength INTEGER,
-      archived INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS brand_channels ON destinations(brandId);
-  `);
+
+  function credentials(account) {
+    const env = process.env[variable(account)] ?? process.env[`GROWTH_${tokenSuffix(account)}`];
+    if (env !== undefined) return { token: env.trim(), source: 'env' };
+    const token = admin?.getToken(account.provider, account.id);
+    return { token, source: token ? 'file' : null };
+  }
 
   function invalid(message) {
     throw new HttpError(400, 'invalid_input', message);
@@ -45,47 +34,50 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
   }
 
   const findBrand = id => config.brands.find(b => b.id === id);
-  function getAccount(id) {
+  async function getAccount(id) {
     if (typeof id !== 'string' || !slug.test(id)) invalid('Invalid account ID.');
-    const account = sql('SELECT * FROM accounts WHERE id=? AND archived=0').get(id);
+    const account = await sql('SELECT * FROM accounts WHERE id=? AND archived=0').get(id);
     if (!account) throw new HttpError(404, 'not_found', 'Active account not found.');
     return account;
   }
 
-  function mappedBufferTargets() {
-    const rows = sql(`SELECT d.targetId FROM destinations d JOIN accounts a ON a.id=d.accountId
+  async function mappedBufferTargets() {
+    const rows = await sql(`SELECT d.targetId FROM destinations d JOIN accounts a ON a.id=d.accountId
       WHERE a.provider='buffer' AND d.archived=0`).all();
     const legacy = config.brands.flatMap(b => Object.values(b.buffer ?? {}));
     return new Set([...legacy, ...rows.map(d => d.targetId)]);
   }
 
-  function accounts() {
-    const assigned = mappedBufferTargets();
-    return sql(`SELECT a.*, (SELECT count(*) FROM destinations d
-      WHERE d.accountId=a.id AND d.archived=0) AS count FROM accounts a ORDER BY a.rowid`).all()
-      .map(row => ({
+  async function accounts() {
+    const assigned = await mappedBufferTargets();
+    const rows = await sql(`SELECT a.*, (SELECT count(*) FROM destinations d
+      WHERE d.accountId=a.id AND d.archived=0) AS count FROM accounts a ORDER BY a.rowid`).all();
+    return rows.map(row => {
+      const { token, source } = credentials(row);
+      return {
         ...row, archived: !!row.archived, env: variable(row),
-        ready: !row.archived && !!accountToken(row),
+        ready: !row.archived && !!token, tokenSource: source,
         targets: JSON.parse(row.targets).map(t => ({
           ...t, assigned: row.provider === 'buffer' && assigned.has(t.id),
         })),
-      }));
+      };
+    });
   }
 
-  function addAccount({ id, name, provider, plan, remoteId }) {
+  async function addAccount({ id, name, provider, plan, remoteId }) {
     if (typeof id !== 'string' || !slug.test(id)) invalid('Use a lowercase ID of up to 32 letters, numbers or hyphens.');
     if (!['buffer', 'metricool'].includes(provider)) invalid('Choose Buffer or Metricool.');
     if (provider === 'buffer' && !['free', 'paid'].includes(plan)) invalid('Select the Buffer plan.');
     const pattern = provider === 'buffer' ? /^[a-zA-Z0-9_-]{1,128}$/ : /^\d{1,32}$/;
     if (typeof remoteId !== 'string' || !pattern.test(remoteId)) invalid('Invalid organization or user ID.');
     const title = label(name);
-    if (sql(`SELECT 1 FROM accounts WHERE id=? OR
+    if (await sql(`SELECT 1 FROM accounts WHERE id=? OR
       (archived=0 AND provider=? AND (remoteId=? OR name=? COLLATE NOCASE))`).get(id, provider, remoteId, title)) {
       conflict('This account ID, name or provider account is already registered.');
     }
-    sql('INSERT INTO accounts(id,name,provider,plan,remoteId) VALUES(?,?,?,?,?)')
+    await sql('INSERT INTO accounts(id,name,provider,plan,remoteId) VALUES(?,?,?,?,?)')
       .run(id, title, provider, provider === 'buffer' ? plan : null, remoteId);
-    return { account: accounts().find(account => account.id === id) };
+    return { account: (await accounts()).find(account => account.id === id) };
   }
 
   function limits(network, provider) {
@@ -94,7 +86,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
   }
 
   // One lookup per brand regardless of how many drafts reference its destinations.
-  function channels(brandId) {
+  async function channels(brandId) {
     const brand = findBrand(brandId);
     if (!brand) return [];
     const result = builtins.map(id => {
@@ -107,17 +99,17 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       };
     });
     const targets = new Map();
-    const rows = sql(`SELECT d.*, a.provider, a.name AS accountName
+    const rows = await sql(`SELECT d.*, a.provider, a.name AS accountName, a.targets
       FROM destinations d LEFT JOIN accounts a ON d.accountId=a.id
       WHERE d.brandId=? ORDER BY d.rowid`).all(brandId);
     for (const row of rows) {
       const { limit, unit, maxBytes } = limits(row.network, row.provider);
       if (!row.archived && row.provider === 'buffer' && !targets.has(row.accountId)) {
-        const list = JSON.parse(getAccount(row.accountId).targets);
+        const list = JSON.parse(row.targets);
         targets.set(row.accountId, new Map(list.map(t => [t.id, t.network])));
       }
       const canBuffer = row.provider === 'buffer' && !row.archived &&
-        !!accountToken({ provider: row.provider, id: row.accountId }) &&
+        !!credentials({ provider: row.provider, id: row.accountId }).token &&
         targets.get(row.accountId).get(row.targetId) === row.network;
       result.push({
         id: row.id, name: row.name, network: row.network, maxBytes, limit: row.maxLength ?? limit, unit,
@@ -128,30 +120,31 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
     return result;
   }
 
-  function delivery(brandId, id) {
-    const channel = channels(brandId).find(c => c.id === id);
+  async function delivery(brandId, id) {
+    const channel = (await channels(brandId)).find(c => c.id === id);
     if (!channel?.canBuffer) return null;
     if (builtins.includes(id)) {
       return { token: process.env.BUFFER_TOKEN.trim(), channelId: findBrand(brandId).buffer[id], network: id };
     }
-    const row = sql('SELECT * FROM destinations WHERE brandId=? AND id=? AND archived=0').get(brandId, id);
-    const account = getAccount(row.accountId);
-    return { token: accountToken(account), channelId: row.targetId, network: row.network };
+    const row = await sql('SELECT * FROM destinations WHERE brandId=? AND id=? AND archived=0').get(brandId, id);
+    if (!row) return null;
+    const token = credentials({ provider: 'buffer', id: row.accountId }).token;
+    return token ? { token, channelId: row.targetId, network: row.network } : null;
   }
 
-  function addChannel({ brandId, network, name, accountId = null, targetId = null, limit = null }) {
+  async function addChannel({ brandId, network, name, accountId = null, targetId = null, limit = null }) {
     if (!findBrand(brandId)) invalid('Unknown brand.');
     const spec = byNetwork.get(network);
     if (!spec) invalid('Unknown network.');
     const title = label(name);
     if (/^(twitter|x)$/i.test(title)) invalid('Unsupported network.');
-    if (channels(brandId).some(c => !c.archived && c.name.toLowerCase() === title.toLowerCase())) {
+    if ((await channels(brandId)).some(c => !c.archived && c.name.toLowerCase() === title.toLowerCase())) {
       conflict('Choose a distinct destination name for this brand.');
     }
     if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1 || limit > (spec.limit ?? 8000))) {
       invalid('Limit must be positive and within the network and editor limits.');
     }
-    const account = accountId === null ? null : getAccount(accountId);
+    const account = accountId === null ? null : await getAccount(accountId);
     let targetName = null;
     if (targetId !== null || account?.provider === 'buffer') {
       const target = account && JSON.parse(account.targets).find(t => t.id === targetId);
@@ -159,26 +152,26 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       targetName = target.name;
       if (account.provider === 'buffer') {
         if (!spec.buffer || target.network !== network) invalid('Choose the matching Buffer network.');
-        if (mappedBufferTargets().has(targetId)) {
+        if ((await mappedBufferTargets()).has(targetId)) {
           conflict('This Buffer channel is already assigned.');
         }
         if (account.plan === 'free' &&
-            sql('SELECT count(*) AS n FROM destinations WHERE accountId=? AND archived=0').get(accountId).n >= 3) {
+            (await sql('SELECT count(*) AS n FROM destinations WHERE accountId=? AND archived=0').get(accountId)).n >= 3) {
           conflict('This Free Buffer account already has three active destinations.');
         }
       }
     }
     const id = randomUUID();
-    sql(`INSERT INTO destinations(id,name,brandId,network,accountId,targetId,targetName,maxLength)
+    await sql(`INSERT INTO destinations(id,name,brandId,network,accountId,targetId,targetName,maxLength)
       VALUES(?,?,?,?,?,?,?,?)`).run(id, title, brandId, network, accountId, targetId, targetName, limit);
-    return { channel: channels(brandId).find(channel => channel.id === id) };
+    return { channel: (await channels(brandId)).find(channel => channel.id === id) };
   }
 
   const inFlight = new Set();
   async function lookup(id) {
-    const account = getAccount(id);
-    const token = accountToken(account);
-    if (!token) invalid('Set the account token on the server and restart first.');
+    const account = await getAccount(id);
+    const { token } = credentials(account);
+    if (!token) invalid('Set an account token before discovering destinations.');
     if (inFlight.has(id)) conflict('Discovery is already running for this account.');
     inFlight.add(id);
     try {
@@ -188,51 +181,56 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       } catch {
         throw new HttpError(502, 'discovery_failed', 'Discovery failed. Check the account ID, permissions and provider limits.');
       }
-      if (!sql('UPDATE accounts SET targets=? WHERE id=? AND archived=0').run(JSON.stringify(targets), id).changes) {
-        conflict('Account was archived during discovery.');
-      }
+      await db.transaction(async () => {
+        if (credentials(account).token !== token) conflict('Account token changed during discovery.');
+        const result = await sql('UPDATE accounts SET targets=? WHERE id=? AND archived=0')
+          .run(JSON.stringify(targets), id);
+        if (!result.changes) conflict('Account was archived during discovery.');
+      });
       return { targets };
     } finally {
       inFlight.delete(id);
     }
   }
 
-  function archive(type, id) {
+  async function archive(type, id) {
     if (type === 'accounts') {
-      getAccount(id);
-      if (sql('SELECT 1 FROM destinations WHERE accountId=? AND archived=0').get(id)) {
+      await getAccount(id);
+      if (await sql('SELECT 1 FROM destinations WHERE accountId=? AND archived=0').get(id)) {
         conflict('Archive this account’s destinations first.');
       }
-      sql("UPDATE accounts SET archived=1,targets='[]' WHERE id=?").run(id);
+      await sql("UPDATE accounts SET archived=1,targets='[]' WHERE id=?").run(id);
     } else {
-      if (sql("SELECT 1 FROM drafts WHERE channel=? AND status IN ('sending','uncertain')").get(id)) {
+      if (await sql("SELECT 1 FROM drafts WHERE channel=? AND status IN ('sending','uncertain')").get(id)) {
         conflict('Resolve pending Buffer outcomes before archiving this destination.');
       }
-      if (!sql('UPDATE destinations SET archived=1 WHERE id=? AND archived=0').run(id).changes) {
+      if (!(await sql('UPDATE destinations SET archived=1 WHERE id=? AND archived=0').run(id)).changes) {
         throw new HttpError(404, 'not_found', 'Active destination not found.');
       }
     }
     return { ok: true };
   }
 
-  function handle(path, body) {
+  async function handle(path, body) {
     const route = path.slice('/api/v1/'.length);
     const discovery = /^accounts\/([a-z0-9-]+)\/discover$/.exec(route);
     if (discovery) return lookup(discovery[1]);
     const removal = /^(accounts|channels)\/([a-z0-9-]+)\/archive$/.exec(route);
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      let result;
-      if (route === 'accounts') result = addAccount(body);
-      else if (route === 'channels') result = addChannel(body);
-      else if (removal) result = archive(removal[1], removal[2]);
-      else throw new HttpError(404, 'not_found', 'Resource not found.');
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    const tokenUpdate = /^accounts\/([a-z0-9-]+)\/token$/.exec(route);
+    return db.transaction(async () => {
+      if (route === 'accounts') return addAccount(body);
+      if (route === 'channels') return addChannel(body);
+      if (removal) return archive(removal[1], removal[2]);
+      if (tokenUpdate && admin) {
+        const account = await getAccount(tokenUpdate[1]);
+        if (credentials(account).source === 'env') conflict('This account token is managed by an environment variable.');
+        const { token } = body;
+        if (token !== null && typeof token !== 'string') invalid('Provide a token or null.');
+        admin.setToken(account.provider, account.id, token, HttpError);
+        return { ok: true };
+      }
+      throw new HttpError(404, 'not_found', 'Resource not found.');
+    });
   }
 
   return { networks, accounts, channels, delivery, handle };

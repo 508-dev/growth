@@ -7,7 +7,7 @@ import test from 'node:test';
 import { demoBrands, newInstance, provision } from '../config.mjs';
 import { createApp } from '../server.mjs';
 
-async function fixture(t) {
+async function fixture(t, admin) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-catalog-'));
   const dbPath = join(dir, 'catalog.sqlite');
   const config = newInstance(demoBrands);
@@ -29,13 +29,13 @@ async function fixture(t) {
   let app;
   async function start() {
     if (app) await stop();
-    app = createApp({ dbPath, config, discover, sendBuffer });
+    app = await createApp({ dbPath, config, admin, discover, sendBuffer });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
   }
   async function stop() {
     await new Promise(resolve => app.server.close(resolve));
-    app.close();
+    await app.close();
   }
   t.after(async () => {
     await stop();
@@ -197,3 +197,60 @@ for (const provider of ['buffer', 'metricool']) {
     }
   });
 }
+
+test('owner manages file tokens and environment variables take precedence even when blank', async t => {
+  const tokens = new Map();
+  const admin = {
+    claimed: () => true,
+    getToken: (provider, id) => tokens.get(`${provider}/${id}`),
+    setToken(provider, id, token) {
+      const key = `${provider}/${id}`;
+      if (token === null) tokens.delete(key);
+      else tokens.set(key, token.trim());
+    },
+  };
+  const { api, editor, discoveredTokens } = await fixture(t, admin);
+  const id = 'file-token-fixture';
+  const endpoint = `accounts/${id}/token`;
+  const { account } = await api('accounts', {
+    id, name: 'Fixture account', provider: 'buffer', plan: 'free', remoteId: 'fixture-org',
+  });
+  const legacy = account.env.replace(/^POSTBOX_/, 'GROWTH_');
+  for (const key of [account.env, legacy]) {
+    const previous = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const accountState = async () => (await api('state')).accounts.find(item => item.id === id);
+  assert.equal((await accountState()).tokenSource, null);
+  await api(endpoint, { token: 'fixture-file' }, 403, editor);
+  await api(endpoint, { token: 42 }, 400);
+  assert.deepEqual(await api(endpoint, { token: ' fixture-file ' }), { ok: true });
+  assert.equal((await accountState()).tokenSource, 'file');
+  assert.equal((await accountState()).ready, true);
+  assert.ok(!JSON.stringify(await accountState()).includes('fixture-file'));
+  await api(`accounts/${id}/discover`, {});
+
+  process.env[legacy] = ' fixture-legacy ';
+  assert.equal((await accountState()).tokenSource, 'env');
+  await api(endpoint, { token: null }, 409);
+  await api(`accounts/${id}/discover`, {});
+  process.env[account.env] = '';
+  const disabled = await accountState();
+  assert.equal(disabled.tokenSource, 'env');
+  assert.equal(disabled.ready, false);
+  await api(endpoint, { token: 'fixture-replace' }, 409);
+  await api(`accounts/${id}/discover`, {}, 400);
+  assert.deepEqual(discoveredTokens, ['fixture-file', 'fixture-legacy']);
+
+  delete process.env[account.env];
+  delete process.env[legacy];
+  assert.equal((await accountState()).tokenSource, 'file');
+  await api(endpoint, { token: null });
+  assert.equal((await accountState()).tokenSource, null);
+  await api(`accounts/${id}/archive`, {});
+  await api(endpoint, { token: 'fixture-file' }, 404);
+});
