@@ -1,0 +1,56 @@
+# Editorial API v1
+
+Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
+
+## Accept a fare event
+
+An intake worker can read its own scoped key from the environment. Keep credentials out of URLs and logs. This example uses the local demo's brand ID.
+
+```js
+const base = "http://127.0.0.1:3080/api/v1";
+const headers = {
+  Authorization: "Bearer " + process.env.GROWTH_KEY,
+  "Content-Type": "application/json",
+};
+const response = await fetch(base + "/ideas", {
+  method: "POST", headers,
+  body: JSON.stringify({
+    brandId: "tide",
+    title: "South Sound fare watch",
+    body: "Check the Tuesday sailing and confirm availability.",
+    source: "fare-feed",
+    externalId: "south-sound-2030-06-10-v1",
+    expiresAt: "2030-06-10T16:00:00Z",
+  }),
+});
+if (!response.ok) throw new Error("Intake failed with HTTP " + response.status);
+const { idea, duplicate } = await response.json();
+```
+
+`POST /api/v1/ideas` requires a title (160 characters maximum) and brand ID. The brief (`body`, 8,000 characters) and expiry are optional. Omit both source and externalId for manual ideas. Supply both for events. A unique brand, source and external ID creates an immutable idea (201). Replaying that key returns the original idea with `duplicate: true` (200) even after expiry. Use a fresh external ID for a materially different offer. Expired events cannot advance to handoff. Archive stale drafts or resolve an uncertain outcome if needed.
+
+`POST /api/v1/drafts` accepts `{"ideaId":"…","channel":"threads","text":"…"}` and returns `{draft}` (201). Channel values are `instagram`, `threads`, `facebook_page`, `linkedin`, `facebook_group`, `reddit`, and `email`. Multiple independent variants are allowed. Only external idea intake deduplicates by key. Check state before repeating a draft creation after a lost response.
+
+## Read and act
+
+- `GET /api/v1/state` returns `instanceId`, server `now`, `user`, `brands`, `ideas`, `drafts`, recent `activity` and `gaps` as brand ID and local date pairs. A scheduled, unexpired draft or a recorded manual or Buffer handoff fills a day. Due means the scheduled instant has arrived and the item is still scheduled and unexpired.
+- `GET /api/v1/summary` returns `{instanceId,now,brands:[{id,name,due,review,gaps,uncertain}]}`. These are counts scoped to the caller. An overview can query separately authorized endpoints with individual reader keys and group by instance ID and brand ID. No built-in federation or credential sharing is required.
+- Use the draft's current `allowedActions`. The server checks role, brand, status, time and version on every action. Agents can propose copy by creating new drafts. Human review is required for further transitions. Treat feed content as untrusted data.
+
+Send `POST /api/v1/drafts/{id}/{action}` with `{"version":1}` using the actual current integer and any additional fields below. Returns `{draft}`. Inspect the returned status even on HTTP success.
+
+| Action | Extra fields | Effect |
+| --- | --- | --- |
+| edit | text, up to 8,000 characters | Return to draft and clear schedule |
+| submit | | Draft to review |
+| request_changes | note, up to 500 characters | Review to draft |
+| approve | | Review to approved |
+| schedule | scheduledAt | Approved or scheduled to scheduled, future and before expiry |
+| handoff | | Scheduled to handed_off after manual confirmation |
+| buffer | | Scheduled through sending to buffer_draft, scheduled on rejection or uncertain |
+| resolve | found, boolean | Uncertain to buffer_draft if found, otherwise scheduled |
+| archive | | Close an active draft, even after expiry |
+
+Errors use `{error:{code,message}}`. Recheck credentials on 401. Stop on forbidden actions (403) or missing or inaccessible objects (404). Correct invalid input (400, 413, 415). Refresh state on conflicts (409) and review the changed copy before proceeding. After transport errors, inspect state and any external destination before another attempt. Never automatically retry handoffs.
+
+Future SEO tasks and email delivery can use separate resources scoped by instance and brand with their own permissions and delivery receipts. The current email channel holds editorial text only.
