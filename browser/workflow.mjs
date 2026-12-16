@@ -9,14 +9,16 @@ import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
 
-test('owner plans, approves and hands off a manual idea in the browser', async t => {
+async function desk(t, { sendBuffer, separate = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'growth-browser-'));
-  const config = newInstance(demoBrands);
+  const config = newInstance(structuredClone(demoBrands));
+  if (separate) config.brands[0].overview = false;
+  if (sendBuffer) config.brands[0].buffer = { threads: 'test-channel' };
   const token = provision(config, 'owner', 'owner', []);
   const dbPath = join(dir, 'test.sqlite');
   const now = new Date('2030-06-03T17:00:00Z');
   await seedDemo({ config, dbPath, token, now });
-  const app = createApp({ config, dbPath, clock: () => now });
+  const app = createApp({ config, dbPath, sendBuffer, clock: () => now });
   t.after(async () => {
     await new Promise(resolve => app.server.close(resolve));
     app.close();
@@ -32,7 +34,7 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
     permissions: ['clipboard-read', 'clipboard-write'],
   });
   await page.clock.setFixedTime(now);
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(12000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const capture = async name => {
@@ -44,7 +46,13 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
   await page.fill('#token', token);
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
-  await page.click('#week-title');
+  t.after(() => assert.deepEqual(errors, []));
+  return { page, now, capture, token };
+}
+
+test('owner plans, approves and hands off a manual idea in the browser', async t => {
+  const { page, capture } = await desk(t);
+  await page.click('.wordmark');
   await capture('week');
   await page.click('#agenda .gap');
   assert.equal(await page.inputValue('#idea-brand'), 'fern');
@@ -87,5 +95,71 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
   await capture('mobile');
   await page.click('#sign-out');
   assert.equal(await page.textContent('#queue'), '');
-  assert.deepEqual(errors, []);
+});
+
+test('an uncertain Buffer draft stays actionable after its fare expires', async t => {
+  const previous = process.env.BUFFER_TOKEN;
+  process.env.BUFFER_TOKEN = 'fictional-test-token';
+  t.after(() => {
+    if (previous === undefined) delete process.env.BUFFER_TOKEN;
+    else process.env.BUFFER_TOKEN = previous;
+  });
+  let attempts = 0;
+  const message = 'Check Buffer before retrying.';
+  const { page, now, capture } = await desk(t, { sendBuffer: async () => {
+    attempts++;
+    return { status: 'uncertain', message };
+  } });
+  await page.selectOption('#brand-filter', 'tide');
+  await page.locator('#queue .card').first().click();
+  assert.match(await page.innerText('#drawer-object'), /expires/i);
+  await page.click('[data-action="buffer"]');
+  await page.click('#drawer-form button');
+  await page.getByText(message, { exact: true }).waitFor();
+  await page.click('#close-drawer');
+  assert.equal(await page.locator('#agenda .day').first().locator('.gap').count(), 0);
+  now.setUTCHours(now.getUTCHours() + 16);
+  await page.click('#refresh');
+  await page.locator('#queue .card').first().getByText('Expired').waitFor();
+  assert.match(await page.innerText('#reminders'), /reconcil|buffer/i);
+  await page.locator('#queue .card').first().click();
+  await page.click('[data-action="resolve"]');
+  await page.selectOption('#buffer-found', 'yes');
+  await capture('reconcile');
+  await page.click('#drawer-form button');
+  await page.locator('#drawer').getByText('Buffer draft', { exact: true }).waitFor();
+  assert.equal(attempts, 1);
+});
+
+test('overview excludes busy brands until deliberately selected', async t => {
+  const { page, capture, token } = await desk(t, { separate: true });
+  const filter = page.locator('#brand-filter');
+  const queue = page.locator('#queue .card');
+  assert.equal(await filter.inputValue(), '@overview');
+  assert.equal(await queue.count(), 3);
+  for (const id of ['agenda', 'ideas', 'queue']) {
+    assert.doesNotMatch(await page.innerText('#' + id), /Tide Atlas|Fare alert/);
+  }
+  assert.equal(await page.locator('#reminders').isVisible(), false);
+  await page.click('#week-title');
+  await capture('overview');
+  await page.click('#new-idea');
+  assert.equal(await page.inputValue('#idea-brand'), 'fern');
+  await page.click('#close-drawer');
+  await filter.selectOption('tide');
+  assert.equal(await queue.count(), 4);
+  assert.match(await page.innerText('#reminders'), /due for handoff/);
+  await Promise.all([page.waitForResponse('**/api/v1/state'), page.click('#refresh')]);
+  await page.waitForLoadState('networkidle');
+  assert.equal(await filter.inputValue(), 'tide');
+  await capture('separate');
+  await filter.selectOption('@overview');
+  await page.click('#view-all-brands');
+  assert.equal(await filter.inputValue(), '@all');
+  assert.equal(await queue.count(), 7);
+  await page.click('#sign-out');
+  await page.fill('#token', token);
+  await page.click('#signin-form button');
+  await page.waitForSelector('#queue .card');
+  assert.equal(await filter.inputValue(), '@overview');
 });

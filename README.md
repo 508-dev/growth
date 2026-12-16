@@ -48,7 +48,19 @@ Stop the process before changing configuration. In `$GROWTH_DATA/config.json`, a
 
 - Run one process per data directory on a local filesystem. Back up the whole directory while stopped, including SQLite side files. Protect backups like the original. Keep the database and its config together.
 - For an independent business use a fresh directory, separate OS access, keys, provider settings and `PORT`. Use a distinct summary reader for each authorized instance. [API v1](docs/api.md) describes the read model.
-- The service listens on IPv4 loopback. For remote use, put an authenticated HTTPS reverse proxy in front, restrict network access, rate limit requests and keep authorization headers and bodies out of logs. This first release targets small trusted teams. State snapshots include all accessible copy and the last 50 draft events.
+- The service listens on IPv4 loopback. For remote use, put an authenticated HTTPS reverse proxy in front, restrict network access, rate limit requests and keep authorization headers and bodies out of logs. This first release targets small trusted teams. State snapshots include all accessible copy and the last 50 draft events per brand.
+
+## Keep a busy brand separate
+
+Set `overview` to `false` on that brand in `config.json` and restart. By default every brand is included.
+
+```json
+{ "id": "tide", "name": "Tide Atlas", "timezone": "America/Los_Angeles", "overview": false }
+```
+
+When some brands are separate, sign-in opens [**Overview**](docs/images/overview.png). Its calendar, inbox, draft queue and reminders cover only included brands. Choose [**Tide Atlas**](docs/images/separate.png) to review that brand by itself, or **All brands** to combine everything you can access. If all your brands are separate, the desk opens on the first one.
+
+This is a shared display preference. Permissions and API results stay the same. Check separate brands for due items and unresolved handoffs, or use the summary API for counts across all authorized brands.
 
 ## Channel boundaries
 
