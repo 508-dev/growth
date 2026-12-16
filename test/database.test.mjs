@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { importSqlite, openDatabase } from '../database.mjs';
+
+const instanceId = 'synthetic-test';
+const databaseUrl = process.env.POSTBOX_TEST_DATABASE_URL;
+const insertIdea = 'INSERT INTO ideas (id, brandId, title, createdAt) VALUES (?, ?, ?, ?)';
+
+async function sourcePath(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'postbox-db-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return join(directory, 'state.sqlite');
+}
+
+async function seed(db) {
+  await db.prepare(insertIdea).run('idea-1', 'sample', 'First', '2026-01-01');
+  await db.prepare(insertIdea).run('idea-2', 'sample', 'Second', '2026-01-01');
+  await db.prepare(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run('draft-1', 'idea-1', 'sample', 'Example', 'sending', 1, '2026-01-01');
+  await db.prepare('INSERT INTO activity (id, draftId, action, actor, at) VALUES (?, ?, ?, ?, ?)')
+    .run(15, 'draft-1', 'create', 'Example', '2026-01-01');
+  await db.prepare('INSERT INTO accounts (id, name, provider, remoteId) VALUES (?, ?, ?, ?)')
+    .run('sample-account', 'Sample', 'example', 'synthetic-remote');
+}
+
+async function verifyQueries(db) {
+  const ideas = await db.prepare('SELECT * FROM ideas WHERE brandId IN (?) ORDER BY createdAt DESC, rowid DESC').all('sample');
+  assert.deepEqual(ideas.map(row => row.id), ['idea-2', 'idea-1']);
+  assert.equal(ideas[0].brandId, 'sample');
+  assert.equal(Object.hasOwn(ideas[0], 'rowid'), false);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM ideas').get()).n, 2);
+  const account = await db.prepare('SELECT * FROM accounts WHERE name=? COLLATE NOCASE').get('sAMPLE');
+  assert.equal(account.remoteId, 'synthetic-remote');
+  assert.equal(await db.prepare('SELECT * FROM ideas WHERE id = ?').get('missing'), undefined);
+  assert.equal((await db.prepare("SELECT '?' AS literal").get()).literal, '?');
+  assert.equal((await db.prepare("UPDATE drafts SET status='uncertain' WHERE status=? RETURNING id").all('sending'))[0].id, 'draft-1');
+}
+
+test('SQLite serializes transactions, rolls back, and binds a database to an instance', async t => {
+  const dbPath = await sourcePath(t);
+  const db = await openDatabase({ dbPath, instanceId });
+  t.after(() => db.close());
+  await seed(db);
+  await verifyQueries(db);
+  const transaction = db.transaction(async () => {
+    await db.prepare(insertIdea).run('rollback', 'sample', 'Temporary', '2026-01-01');
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM ideas').get()).n, 3);
+    throw new Error('rollback test');
+  });
+  const outside = db.prepare('SELECT count(*) AS n FROM ideas').get();
+  await assert.rejects(transaction, /rollback test/);
+  assert.equal((await outside).n, 2);
+  await db.close();
+  await assert.rejects(openDatabase({ dbPath, instanceId: 'different' }), /different instance/);
+});
+
+test('PostgreSQL imports SQLite offline, preserves ordering and enforces session ownership', {
+  skip: !databaseUrl && 'requires a blank ephemeral POSTBOX_TEST_DATABASE_URL',
+}, async t => {
+  const dbPath = await sourcePath(t);
+  const sqlite = await openDatabase({ dbPath, instanceId });
+  try {
+    await seed(sqlite);
+  } finally {
+    await sqlite.close();
+  }
+  await importSqlite({ dbPath, databaseUrl, instanceId });
+  const db = await openDatabase({ databaseUrl, instanceId });
+  t.after(() => db.close());
+  await assert.rejects(openDatabase({ databaseUrl, instanceId }), /session/);
+  await verifyQueries(db);
+  const result = await db.prepare('INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)')
+    .run('draft-1', 'update', 'Example', '2026-01-01');
+  assert.deepEqual(result, { changes: 1 });
+  assert.deepEqual((await db.prepare('SELECT id FROM activity ORDER BY id').all()).map(row => row.id), [15, 16]);
+  await db.close();
+  await assert.rejects(openDatabase({ databaseUrl, instanceId: 'different' }), /different instance/);
+  await assert.rejects(importSqlite({ dbPath, databaseUrl, instanceId }), /must be empty/);
+});
