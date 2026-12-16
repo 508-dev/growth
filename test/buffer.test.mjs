@@ -113,9 +113,9 @@ test('counts raw text as UTF-8 bytes, Unicode code points, or graphemes', () => 
   assert.deepEqual(networks.map(({ id, limit, unit, buffer }) => [id, limit, unit, buffer]), [
     ['instagram', 2200, 'characters', false],
     ['threads', 500, 'bytes', true],
-    ['facebook_page', 5000, 'characters', true],
-    ['linkedin', 3000, 'characters', true],
-    ['facebook_group', 5000, 'characters', false],
+    ['facebook_page', 5000, 'UTF-16 units', true],
+    ['linkedin', 3000, 'UTF-16 units', true],
+    ['facebook_group', 5000, 'UTF-16 units', false],
     ['reddit', null, 'characters', false],
     ['email', null, 'characters', false],
     ['bluesky', 300, 'graphemes', true],
@@ -150,9 +150,9 @@ test('rejects manual, unknown, and missing networks before fetching', async () =
 
 test('rejects over-limit Buffer text before fetching and permits the exact limit', async () => {
   for (const [network, text] of [
-    ['threads', 'é'.repeat(250)],
-    ['linkedin', '💡'.repeat(3000)],
-    ['facebook_page', 'a'.repeat(5000)],
+    ['threads', 'é'.repeat(500)],
+    ['linkedin', '💡'.repeat(1500)],
+    ['facebook_page', '💡'.repeat(2500)],
     ['bluesky', '👩‍💻' + 'a'.repeat(299)],
   ]) {
     const fetchImpl = async () => Response.json(success);
@@ -269,4 +269,19 @@ test('discovery times out even while reading the response body', async t => {
   t.mock.timers.tick(10_000);
   await assert.rejects(result, { message: 'Provider did not return a valid destination list.' });
   assert.equal(signal.aborted, true);
+});
+
+test('weighted links affect preflight while the original draft text is sent', async () => {
+  const text = '💡'.repeat(1487) + ' https://example.invalid/' + 'a'.repeat(200) + '.';
+  let calls = 0;
+  const fetchImpl = async (_url, request) => {
+    calls += 1;
+    assert.equal(JSON.parse(request.body).variables.input.text, text);
+    return Response.json(success);
+  };
+  assert.equal((await sendBufferDraft({ ...input, network: 'linkedin', text, fetchImpl })).status, 'success');
+  assert.equal((await sendBufferDraft({
+    ...input, network: 'linkedin', text: text + ' ', fetchImpl,
+  })).status, 'rejected');
+  assert.equal(calls, 1);
 });
