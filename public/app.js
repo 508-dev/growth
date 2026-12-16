@@ -359,7 +359,7 @@ function render() {
 function drawerError(message) {
   const error = get('drawer-error');
   error.textContent = message;
-  if (message) error.scrollIntoView({ block: 'nearest' });
+  if (message) error.scrollIntoView({ block: 'center' });
 }
 
 function showPanel(type, id, title) {
