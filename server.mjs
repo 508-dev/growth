@@ -1,0 +1,468 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { countText, sendBufferDraft } from './buffer.mjs';
+import { createCatalog } from './catalog.mjs';
+
+const active = new Set(['draft', 'review', 'approved', 'scheduled']);
+const staticFiles = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+]);
+
+class HttpError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    Object.assign(this, { status, code });
+  }
+}
+
+function invalid(message) {
+  throw new HttpError(400, 'invalid_input', message);
+}
+
+function missing() {
+  throw new HttpError(404, 'not_found', 'Resource not found.');
+}
+
+function string(value, key, max, required = true) {
+  if (typeof value !== 'string' || value.length > max || value.includes('\0') || (required && !value.trim())) {
+    invalid(`Invalid ${key}.`);
+  }
+  return value;
+}
+
+function instant(value, key) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) {
+    invalid(`Invalid ${key}. Use an ISO UTC instant.`);
+  }
+  const date = new Date(value);
+  const canonical = value.includes('.') ? value : value.replace('Z', '.000Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== canonical) invalid(`Invalid ${key}.`);
+  return canonical;
+}
+
+async function readJson(request) {
+  if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw new HttpError(415, 'unsupported_media_type', 'Send application/json.');
+  }
+  const chunks = [];
+  let size = 0;
+  // Keep the socket available for the error response when exiting early.
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > 65536) {
+      request.resume();
+      throw new HttpError(413, 'body_too_large', 'Request body exceeds 64 KiB.');
+    }
+    chunks.push(chunk);
+  }
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+  } catch {
+    invalid('Malformed JSON.');
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('Expected a JSON object.');
+  return body;
+}
+
+function initialize(db) {
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS ideas (
+      id TEXT PRIMARY KEY, brandId TEXT NOT NULL, title TEXT NOT NULL, body TEXT,
+      source TEXT, externalId TEXT, expiresAt TEXT, createdAt TEXT NOT NULL,
+      UNIQUE (brandId, source, externalId)
+    );
+    CREATE TABLE IF NOT EXISTS drafts (
+      id TEXT PRIMARY KEY, ideaId TEXT NOT NULL REFERENCES ideas(id), channel TEXT NOT NULL,
+      text TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL,
+      scheduledAt TEXT, updatedAt TEXT NOT NULL, bufferId TEXT, note TEXT
+    );
+    CREATE TABLE IF NOT EXISTS activity (
+      id INTEGER PRIMARY KEY, draftId TEXT NOT NULL REFERENCES drafts(id),
+      action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS drafts_idea ON drafts(ideaId);
+  `);
+}
+
+function expired(row, now) {
+  return row.expiresAt !== null && row.expiresAt <= now;
+}
+
+function actions(row, user, channel, now) {
+  const owner = user.role === 'owner';
+  if (user.role === 'agent') return [];
+  if (row.status === 'uncertain') return owner ? ['resolve'] : [];
+  if (!active.has(row.status)) return [];
+  const result = owner ? ['archive'] : [];
+  if (expired(row, now)) return result;
+  if (owner || row.status === 'draft' || row.status === 'review') result.push('edit');
+  if (row.status === 'draft') result.push('submit');
+  if (!owner) return result;
+  if (row.status === 'review') result.push('approve', 'request_changes');
+  if (row.status === 'approved' || row.status === 'scheduled') {
+    result.push('schedule');
+    if (channel?.canBuffer && !channel.archived) result.push('buffer');
+  }
+  if (row.status === 'scheduled') result.push('handoff');
+  return result;
+}
+
+function localDate(formatter, instant) {
+  const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function viewIdea(row, now) {
+  return { ...row, expired: expired(row, now) };
+}
+
+export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
+  const formatters = new Map(config.brands.map(brand => [brand.id, new Intl.DateTimeFormat('en', {
+    timeZone: brand.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+  })]));
+  const users = new Map(config.users.map(user => [user.tokenHash, {
+    ...user,
+    brands: config.brands.filter(brand => user.role === 'owner' || user.brandIds.includes(brand.id)),
+  }]));
+  const db = new DatabaseSync(dbPath);
+  const now = () => clock().toISOString();
+  const sql = (query) => db.prepare(query);
+  const transaction = (work) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  const log = (id, action, actor, at) => sql(
+    'INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)',
+  ).run(id, action, actor, at);
+
+  let catalog;
+  try {
+    initialize(db);
+    catalog = createCatalog({ db, config, discover, HttpError });
+    transaction(() => {
+      const at = now();
+      const recovered = sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
+        WHERE status = 'sending' RETURNING id`).all(at);
+      for (const { id } of recovered) log(id, 'buffer_uncertain', 'System', at);
+    });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
+  const joinedDrafts = 'SELECT d.*, i.brandId, i.expiresAt FROM drafts d JOIN ideas i ON i.id = d.ideaId';
+  const getDraft = id => sql(`${joinedDrafts} WHERE d.id = ?`).get(id);
+
+  function brandFor(user, id) {
+    const brand = user.brands.find(brand => brand.id === id);
+    if (!brand) missing();
+    return brand;
+  }
+
+  function viewDraft(row, user, at, channels = catalog.channels(row.brandId)) {
+    const { expiresAt, ...draft } = row;
+    const brand = brandFor(user, draft.brandId);
+    const isExpired = expired({ expiresAt }, at);
+    return {
+      ...draft,
+      expired: isExpired,
+      due: !isExpired && draft.status === 'scheduled' && draft.scheduledAt <= at,
+      allowedActions: actions(row, user, channels.find(channel => channel.id === row.channel), at),
+      scheduledDate: draft.scheduledAt ? localDate(formatters.get(brand.id), draft.scheduledAt) : null,
+    };
+  }
+
+  function snapshot(user, summary) {
+    const at = now();
+    const brandIds = user.brands.map(brand => brand.id);
+    const placeholders = brandIds.map(() => '?').join(',') || 'NULL';
+    const channelsByBrand = new Map(brandIds.map(id => [id, catalog.channels(id)]));
+    const drafts = sql(`${joinedDrafts} WHERE i.brandId IN (${placeholders})
+      ORDER BY d.updatedAt DESC, d.rowid DESC`).all(...brandIds).map(row => viewDraft(row, user, at, channelsByBrand.get(row.brandId)));
+    const gaps = [];
+    const counts = user.brands.map(brand => {
+      const rows = drafts.filter(draft => draft.brandId === brand.id);
+      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft'].includes(draft.status)
+        || (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
+      const today = new Date(`${localDate(formatters.get(brand.id), at)}T00:00:00.000Z`);
+      let gapCount = 0;
+      for (let day = 0; day < 7; day++, today.setUTCDate(today.getUTCDate() + 1)) {
+        const date = today.toISOString().slice(0, 10);
+        if (!filled.has(date)) {
+          gaps.push({ brandId: brand.id, date });
+          gapCount++;
+        }
+      }
+      return {
+        id: brand.id, name: brand.name, gaps: gapCount,
+        due: rows.filter(row => row.due).length,
+        review: rows.filter(row => !row.expired && row.status === 'review').length,
+        uncertain: rows.filter(row => row.status === 'uncertain').length,
+      };
+    });
+    const base = { instanceId: config.instanceId, now: at };
+    if (summary) return { ...base, brands: counts };
+
+    const ideas = sql(`SELECT * FROM ideas WHERE brandId IN (${placeholders})
+      ORDER BY createdAt DESC, rowid DESC`).all(...brandIds).map(row => viewIdea(row, at));
+    const activity = sql(`
+      WITH ranked AS (
+        SELECT a.*, ROW_NUMBER() OVER (PARTITION BY i.brandId ORDER BY a.id DESC) AS rank
+        FROM activity a
+        JOIN drafts d ON d.id = a.draftId JOIN ideas i ON i.id = d.ideaId
+        WHERE i.brandId IN (${placeholders})
+      )
+      SELECT draftId, action, actor, at FROM ranked WHERE rank <= 50 ORDER BY id DESC
+    `).all(...brandIds);
+    const brands = user.brands.map(({ id, name, timezone, overview }) => {
+      const channels = channelsByBrand.get(id);
+      return {
+        id, name, timezone, overview: overview !== false, channels,
+        bufferChannels: channels.filter(channel => channel.canBuffer && !channel.archived).map(channel => channel.id),
+      };
+    });
+    const accounts = user.role === 'owner' ? { accounts: catalog.accounts() } : {};
+    return {
+      ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
+      ...accounts, ideas, drafts, activity, gaps,
+    };
+  }
+
+  function createIdea(user, body) {
+    const brand = brandFor(user, body.brandId);
+    const title = string(body.title, 'title', 160);
+    const content = body.body == null ? null : string(body.body, 'body', 8000, false);
+    const source = body.source == null ? null : string(body.source, 'source', 160);
+    const externalId = body.externalId == null ? null : string(body.externalId, 'externalId', 500);
+    if ((source === null) !== (externalId === null)) invalid('Supply source and externalId together.');
+    const expiresAt = body.expiresAt == null ? null : instant(body.expiresAt, 'expiresAt');
+    return transaction(() => {
+      const at = now();
+      if (source !== null) {
+        const existing = sql('SELECT * FROM ideas WHERE brandId = ? AND source = ? AND externalId = ?')
+          .get(brand.id, source, externalId);
+        if (existing) return { idea: viewIdea(existing, at), duplicate: true };
+      }
+      const row = { id: randomUUID(), brandId: brand.id, title, body: content, source, externalId, expiresAt, createdAt: at };
+      sql('INSERT INTO ideas (id, brandId, title, body, source, externalId, expiresAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(row.id, brand.id, title, content, source, externalId, expiresAt, at);
+      return { idea: viewIdea(row, at), duplicate: false };
+    });
+  }
+
+  function createDraft(user, body) {
+    return transaction(() => {
+      const idea = sql('SELECT * FROM ideas WHERE id = ?').get(string(body.ideaId, 'ideaId', 100));
+      if (!idea) missing();
+      brandFor(user, idea.brandId);
+      const at = now();
+      if (expired(idea, at)) throw new HttpError(409, 'expired', 'This idea has expired.');
+      const channel = catalog.channels(idea.brandId).find(channel => channel.id === body.channel);
+      if (!channel || channel.archived) invalid('Invalid or archived channel.');
+      const text = string(body.text, 'text', 8000);
+      const id = randomUUID();
+      sql(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
+        VALUES (?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, at);
+      log(id, 'create', user.name, at);
+      return { draft: viewDraft(getDraft(id), user, at) };
+    });
+  }
+
+  function save(row, user, at, action) {
+    const result = sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, note = ?,
+      version = version + 1, updatedAt = ? WHERE id = ? AND version = ?`)
+      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.note, at, row.id, row.version);
+    if (!result.changes) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
+    log(row.id, action, user.name, at);
+    return { draft: viewDraft(getDraft(row.id), user, at) };
+  }
+
+  function enforceTextLimit(channel, text) {
+    if (!channel) invalid('Invalid channel.');
+    if (channel.limit !== null && countText(text, channel.unit) > channel.limit) {
+      throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.limit} ${channel.unit}.`);
+    }
+    if (channel.maxBytes != null && countText(text, 'bytes') > channel.maxBytes) {
+      throw new HttpError(400, 'channel_limit_exceeded', `Draft exceeds the channel limit of ${channel.maxBytes} bytes.`);
+    }
+  }
+
+  function beforeBuffer(row) {
+    return row.scheduledAt === null ? 'approved' : 'scheduled';
+  }
+
+  async function changeDraft(user, id, action, body) {
+    let delivery;
+    const result = transaction(() => {
+      const row = getDraft(id);
+      if (!row) missing();
+      brandFor(user, row.brandId);
+      const channel = catalog.channels(row.brandId).find(channel => channel.id === row.channel);
+      const at = now();
+      if (!Number.isSafeInteger(body.version) || body.version < 1) invalid('Invalid version.');
+      if (row.version !== body.version) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
+      if (!actions(row, user, channel, at).includes(action)) {
+        throw new HttpError(403, 'action_forbidden', 'This action is unavailable for this draft.');
+      }
+
+      switch (action) {
+        case 'edit':
+          row.text = string(body.text, 'text', 8000);
+          row.status = 'draft';
+          row.scheduledAt = null;
+          break;
+        case 'submit':
+          row.status = 'review';
+          row.note = null;
+          break;
+        case 'approve':
+          enforceTextLimit(channel, row.text);
+          row.status = 'approved';
+          break;
+        case 'request_changes':
+          row.status = 'draft';
+          row.note = string(body.note, 'note', 500);
+          break;
+        case 'schedule':
+          row.scheduledAt = instant(body.scheduledAt, 'scheduledAt');
+          if (row.scheduledAt <= at || (row.expiresAt && row.scheduledAt >= row.expiresAt)) {
+            invalid('Schedule a future time before the idea expires.');
+          }
+          row.status = 'scheduled';
+          break;
+        case 'handoff':
+          row.status = 'handed_off';
+          break;
+        case 'archive':
+          row.status = 'archived';
+          break;
+        case 'resolve':
+          if (typeof body.found !== 'boolean') invalid('Invalid found value.');
+          row.status = body.found ? 'buffer_draft' : beforeBuffer(row);
+          break;
+        case 'buffer': {
+          enforceTextLimit(channel, row.text);
+          const destination = catalog.delivery(row.brandId, row.channel);
+          if (!destination) throw new HttpError(403, 'action_forbidden', 'Buffer is unavailable for this draft.');
+          delivery = { ...destination, text: row.text };
+          row.status = 'sending';
+          break;
+        }
+      }
+      const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
+      return save(row, user, at, auditAction);
+    });
+    if (!delivery) return result;
+
+    let outcome;
+    try {
+      outcome = await sendBuffer(delivery);
+    } catch {
+      outcome = { status: 'uncertain' };
+    }
+
+    return transaction(() => {
+      const row = getDraft(id);
+      if (row.status !== 'sending' || row.version !== result.draft.version) {
+        throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
+      }
+      const rejected = outcome?.status === 'rejected';
+      if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
+        row.status = 'buffer_draft';
+        row.bufferId = outcome.id;
+      } else {
+        row.status = rejected ? beforeBuffer(row) : 'uncertain';
+      }
+      const auditAction = rejected ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
+      const saved = save(row, user, now(), auditAction);
+      if (row.status === 'buffer_draft') return saved;
+
+      // The adapter returns fixed user-facing messages for these outcomes.
+      const adapterMessage = ['rejected', 'uncertain'].includes(outcome?.status) ? outcome.message : null;
+      const fallback = rejected
+        ? 'Buffer rejected the draft. Check the channel settings and draft text.'
+        : 'Buffer did not confirm the draft outcome. Check Buffer before retrying.';
+      return { ...saved, message: adapterMessage || fallback };
+    });
+  }
+
+  function authenticate(request) {
+    const match = /^Bearer ([^\s]{1,1024})$/i.exec(request.headers.authorization ?? '');
+    const user = match && users.get(createHash('sha256').update(match[1]).digest('hex'));
+    if (!user) throw new HttpError(401, 'unauthorized', 'A valid bearer token is required.');
+    return user;
+  }
+
+  async function route(request, response) {
+    const path = request.url.split('?')[0];
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Cache-Control', 'no-store');
+    if (request.method === 'GET' && staticFiles.has(path)) {
+      const [file, mime] = staticFiles.get(path);
+      const contents = await readFile(new URL(`./public/${file}`, import.meta.url));
+      response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+      response.setHeader('Content-Type', mime);
+      response.end(contents);
+      return;
+    }
+    if (!path.startsWith('/api/v1/')) missing();
+    const user = authenticate(request);
+    if (request.method === 'GET' && path === '/api/v1/summary') return snapshot(user, true);
+    if (user.role === 'reader') throw new HttpError(403, 'forbidden', 'This token can access the summary only.');
+    if (request.method === 'GET' && path === '/api/v1/state') return snapshot(user, false);
+    if (request.method !== 'POST') missing();
+    if (/^\/api\/v1\/(?:accounts|channels)(?:\/|$)/.test(path)) {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Catalog management requires an owner.');
+      return catalog.handle(path, await readJson(request));
+    }
+    if (path === '/api/v1/ideas') {
+      const result = createIdea(user, await readJson(request));
+      response.statusCode = result.duplicate ? 200 : 201;
+      return result;
+    }
+    if (path === '/api/v1/drafts') {
+      const result = createDraft(user, await readJson(request));
+      response.statusCode = 201;
+      return result;
+    }
+    const action = /^\/api\/v1\/drafts\/([a-f0-9-]{36})\/([a-z_]+)$/.exec(path);
+    if (!action) missing();
+    return changeDraft(user, action[1], action[2], await readJson(request));
+  }
+
+  const server = createServer(async (request, response) => {
+    try {
+      const result = await route(request, response);
+      if (result !== undefined) {
+        response.setHeader('Content-Type', 'application/json; charset=utf-8');
+        response.end(JSON.stringify(result));
+      }
+    } catch (error) {
+      if (response.destroyed) return;
+      const knownError = error instanceof HttpError;
+      response.statusCode = knownError ? error.status : 500;
+      if (response.statusCode === 401) response.setHeader('WWW-Authenticate', 'Bearer');
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      response.end(JSON.stringify({
+        error: knownError ? { code: error.code, message: error.message }
+          : { code: 'internal_error', message: 'The request could not be completed.' },
+      }));
+    }
+  });
+  return { server, close: () => db.close() };
+}

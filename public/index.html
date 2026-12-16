@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Growth · Editorial desk</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <span class="wordmark">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 28V15M16 21C8 21 5 17 5 9c7 0 11 4 11 12ZM16 16C16 8 20 4 27 4c0 8-4 12-11 12Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Growth
+    </span>
+    <div id="account" class="account" hidden><span id="identity"></span><button id="sign-out" type="button">Sign out</button></div>
+  </header>
+  <main>
+    <section id="signin" class="signin" aria-labelledby="signin-title">
+      <p class="eyebrow">Editorial desk</p>
+      <h1 id="signin-title">Plan what’s next.</h1>
+      <form id="signin-form">
+        <label for="token">Access token</label>
+        <input id="token" type="password" required autocomplete="off" spellcheck="false">
+        <button class="primary">Sign in</button>
+        <p id="signin-error" class="error" role="alert"></p>
+      </form>
+    </section>
+    <div id="workspace" hidden>
+      <section class="intro" aria-labelledby="week-title">
+        <div><p class="eyebrow">Editorial desk</p><h1 id="week-title">The editorial week</h1><p id="week-range" class="subtle"></p></div>
+        <div class="toolbar"><label class="brand-control" for="brand-filter">Brand<select id="brand-filter"></select></label><button id="manage-channels" type="button" hidden>Channels</button><button id="refresh" type="button">Refresh</button><button id="new-idea" class="primary" type="button">＋ New idea</button></div>
+      </section>
+      <div id="overview-note" class="overview-note subtle" hidden><span id="overview-note-text"></span><button id="view-all-brands" type="button">View all</button></div>
+      <p id="workspace-message" class="notice" role="status" hidden></p>
+      <div id="reminders" class="reminders" aria-label="Draft reminders" role="group" hidden></div>
+      <section class="agenda-section" aria-labelledby="agenda-title">
+        <div class="section-heading"><h2 id="agenda-title">Week agenda</h2><span class="subtle">Brand-local dates<span class="agenda-hint"> · Scroll for more</span></span></div>
+        <div id="agenda" class="agenda"></div>
+      </section>
+      <div class="desk">
+        <section aria-labelledby="ideas-title"><div class="section-heading"><h2 id="ideas-title">Ideas inbox</h2><span class="count" id="idea-count"></span></div><div id="ideas" class="stack"></div></section>
+        <section aria-labelledby="queue-title"><div class="section-heading"><h2 id="queue-title">Draft queue</h2><span class="count" id="draft-count"></span></div><div id="queue" class="stack"></div></section>
+      </div>
+    </div>
+  </main>
+  <dialog id="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-heading"><h2 id="drawer-title"></h2><button id="close-drawer" type="button" aria-label="Close panel">×</button></div>
+    <p id="drawer-error" class="error" role="alert"></p>
+    <div id="drawer-object"></div>
+    <div id="drawer-form"></div>
+  </dialog>
+</body>
+</html>
