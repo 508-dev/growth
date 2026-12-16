@@ -1,6 +1,8 @@
 'use strict';
 
 const get = (id) => document.getElementById(id);
+const overviewView = '@overview';
+const allBrandsView = '@all';
 const channels = {
   instagram: ['Instagram', 'Include the caption and any image, carousel or video notes.'],
   threads: ['Threads', 'Write the post as plain text.'],
@@ -91,7 +93,7 @@ async function refresh(updatePanel = true) {
 function canRefreshReminders() {
   return token && state && !document.hidden && !get('workspace').hidden &&
     !get('drawer').open && !writing && !reading &&
-    !document.activeElement?.closest('#agenda, #ideas, #queue, #reminders');
+    !document.activeElement?.closest('#agenda, #ideas, #queue, #reminders, #overview-note');
 }
 
 setInterval(async () => {
@@ -219,10 +221,34 @@ function renderAgenda(brands, drafts) {
   }
 }
 
-function render() {
+function inView(brand, view) {
+  if (view === overviewView) return brand.overview !== false;
+  return view === allBrandsView || brand.id === view;
+}
+
+function renderBrandFilter() {
   const filter = get('brand-filter');
-  options(filter, [['', 'All brands'], ...state.brands.map(({ id, name }) => [id, name])], filter.value);
-  const visible = (id) => !filter.value || id === filter.value;
+  const separate = state.brands.filter((brand) => brand.overview === false).length;
+  const mixed = separate > 0 && separate < state.brands.length;
+  const entries = state.brands.map(({ id, name }) => [id, name]);
+  if (state.brands.length > 1) {
+    const all = [allBrandsView, 'All brands'];
+    if (mixed) entries.unshift([overviewView, 'Overview'], all);
+    else if (separate === 0) entries.unshift(all);
+    else entries.push(all);
+  }
+  options(filter, entries, filter.value);
+  filter.disabled = !entries.length;
+  get('overview-note').hidden = filter.value !== overviewView;
+  get('overview-note-text').textContent = separate + (separate === 1 ? ' brand separate' : ' brands separate');
+  return filter.value;
+}
+
+function render() {
+  const view = renderBrandFilter();
+  const brands = state.brands.filter((brand) => inView(brand, view));
+  const brandIds = new Set(brands.map(({ id }) => id));
+  const visible = (id) => brandIds.has(id);
   const ideas = state.ideas.filter(({ brandId }) => visible(brandId));
   const drafts = state.drafts.filter(({ brandId }) => visible(brandId));
   const due = drafts.filter((draft) => draft.due && !draft.expired);
@@ -250,7 +276,7 @@ function render() {
   get('new-idea').disabled = !state.brands.length;
   get('idea-count').textContent = ideas.length;
   get('draft-count').textContent = drafts.length + ' total';
-  renderAgenda(state.brands.filter(({ id }) => visible(id)), drafts);
+  renderAgenda(brands, drafts);
   get('ideas').replaceChildren(...ideas.map((idea) => {
     const card = button('', () => openIdea(idea.id), 'card');
     card.append(node('span', idea.title, 'card-title'), brandIdentity(brandFor(idea.brandId), idea.source));
@@ -365,10 +391,17 @@ async function write(path, payload, onSuccess) {
   }
 }
 
-function openNewIdea(brandId = get('brand-filter').value) {
+function openNewIdea(brandId = state.brands.find((brand) => inView(brand, get('brand-filter').value))?.id) {
   showPanel('new-idea', null, 'New idea');
   const { form, finish } = makeForm('Save idea', () => {
-    write('/ideas', { brandId: brand.value, title: title.value.trim(), body: body.value }, ({ idea }) => openIdea(idea.id));
+    write('/ideas', { brandId: brand.value, title: title.value.trim(), body: body.value }, ({ idea }) => {
+      const filter = get('brand-filter');
+      if (!inView(brandFor(idea.brandId), filter.value)) {
+        filter.value = idea.brandId;
+        render();
+      }
+      openIdea(idea.id);
+    });
   });
   const brand = field(form, 'idea-brand', 'Brand', node('select'));
   options(brand, state.brands.map(({ id, name }) => [id, name]), brandId);
@@ -561,6 +594,8 @@ get('sign-out').addEventListener('click', () => {
     get(id).replaceChildren();
   }
   notice('');
+  get('overview-note').hidden = true;
+  get('overview-note-text').textContent = '';
   get('workspace').hidden = true;
   get('account').hidden = true;
   get('signin').hidden = false;
@@ -568,6 +603,12 @@ get('sign-out').addEventListener('click', () => {
 });
 
 get('brand-filter').addEventListener('change', render);
+get('view-all-brands').addEventListener('click', () => {
+  const filter = get('brand-filter');
+  filter.value = allBrandsView;
+  render();
+  filter.focus();
+});
 get('new-idea').addEventListener('click', () => openNewIdea());
 get('refresh').addEventListener('click', async () => {
   if (writing || reading) return;

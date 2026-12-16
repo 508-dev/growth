@@ -83,6 +83,9 @@ h2 { font-size: 1.7rem; letter-spacing: -.035em; }
 .slot .badge { justify-self: start; margin-top: .18rem; }
 .day .gap { border-style: dashed; border-radius: 6px; }
 .gap-action { color: var(--muted); font-size: .77rem; font-weight: 500; }
+.overview-note { display: flex; align-items: center; gap: .55rem; margin: -1rem 0 1.25rem; }
+.overview-note button { padding: .2rem .5rem; font-size: .82rem; }
+.overview-note:not([hidden]) ~ .reminders { margin-top: 0; }
 .reminders { display: flex; flex-wrap: wrap; gap: .45rem; margin: -1rem 0 1.25rem; }
 .reminders button { padding: .35rem .65rem; font-size: .85rem; }
 .due-reminder { background: var(--wash); color: #852b19; }
