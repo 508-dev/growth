@@ -4,7 +4,13 @@ import { discoverTargets, networks } from './buffer.mjs';
 const builtins = ['instagram', 'threads', 'facebook_page', 'linkedin', 'facebook_group', 'reddit', 'email'];
 const byNetwork = new Map(networks.map(network => [network.id, network]));
 const slug = /^[a-z][a-z0-9-]{0,31}$/;
-const variable = ({ provider, id }) => `GROWTH_${provider}_${id.replaceAll('-', '_')}`.toUpperCase();
+const tokenSuffix = ({ provider, id }) => `${provider}_${id.replaceAll('-', '_')}`.toUpperCase();
+const variable = account => `POSTBOX_${tokenSuffix(account)}`;
+
+function accountToken(account) {
+  const suffix = tokenSuffix(account);
+  return (process.env[`POSTBOX_${suffix}`] ?? process.env[`GROWTH_${suffix}`])?.trim();
+}
 
 // Only the owner can mutate this catalog. Provider credentials never enter SQLite.
 export function createCatalog({ db, config, discover = discoverTargets, HttpError }) {
@@ -59,7 +65,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
       WHERE d.accountId=a.id AND d.archived=0) AS count FROM accounts a ORDER BY a.rowid`).all()
       .map(row => ({
         ...row, archived: !!row.archived, env: variable(row),
-        ready: !row.archived && !!process.env[variable(row)]?.trim(),
+        ready: !row.archived && !!accountToken(row),
         targets: JSON.parse(row.targets).map(t => ({
           ...t, assigned: row.provider === 'buffer' && assigned.has(t.id),
         })),
@@ -111,7 +117,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
         targets.set(row.accountId, new Map(list.map(t => [t.id, t.network])));
       }
       const canBuffer = row.provider === 'buffer' && !row.archived &&
-        !!process.env[variable({provider: row.provider, id: row.accountId})]?.trim() &&
+        !!accountToken({ provider: row.provider, id: row.accountId }) &&
         targets.get(row.accountId).get(row.targetId) === row.network;
       result.push({
         id: row.id, name: row.name, network: row.network, maxBytes, limit: row.maxLength ?? limit, unit,
@@ -130,7 +136,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
     }
     const row = sql('SELECT * FROM destinations WHERE brandId=? AND id=? AND archived=0').get(brandId, id);
     const account = getAccount(row.accountId);
-    return { token: process.env[variable(account)]?.trim(), channelId: row.targetId, network: row.network };
+    return { token: accountToken(account), channelId: row.targetId, network: row.network };
   }
 
   function addChannel({ brandId, network, name, accountId = null, targetId = null, limit = null }) {
@@ -171,7 +177,7 @@ export function createCatalog({ db, config, discover = discoverTargets, HttpErro
   const inFlight = new Set();
   async function lookup(id) {
     const account = getAccount(id);
-    const token = process.env[variable(account)]?.trim();
+    const token = accountToken(account);
     if (!token) invalid('Set the account token on the server and restart first.');
     if (inFlight.has(id)) conflict('Discovery is already running for this account.');
     inFlight.add(id);

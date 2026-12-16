@@ -8,13 +8,15 @@ import { demoBrands, newInstance, provision } from '../config.mjs';
 import { createApp } from '../server.mjs';
 
 async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'growth-catalog-'));
+  const dir = await mkdtemp(join(tmpdir(), 'postbox-catalog-'));
   const dbPath = join(dir, 'catalog.sqlite');
   const config = newInstance(demoBrands);
   const owner = provision(config, 'owner', 'owner', []);
   const editor = provision(config, 'editor', 'editor', ['fern']);
   const sent = [];
-  const discover = async ({ remoteId, provider }) => {
+  const discoveredTokens = [];
+  const discover = async ({ remoteId, provider, token }) => {
+    discoveredTokens.push(token);
     if (provider === 'metricool') return [{ id: '42', name: 'Studio', network: null }];
     return Array.from({ length: 4 }, (_, i) => ({
       id: remoteId + i, name: 'Feed ' + i, network: 'threads',
@@ -62,7 +64,7 @@ async function fixture(t) {
     });
     await api('accounts/' + id + '/discover', {});
   };
-  return { api, editor, account, sent, restart: start };
+  return { api, editor, account, sent, discoveredTokens, restart: start };
 }
 
 test('owner manages unlimited named destinations without changing scoped API access', async t => {
@@ -133,3 +135,65 @@ test('Buffer quotas span brands per account, bindings persist and approval gates
   assert.equal(archived.archived, true);
   assert.equal(archived.canBuffer, false);
 });
+
+for (const provider of ['buffer', 'metricool']) {
+  test(`Postbox account token takes precedence for ${provider} and blank disables the legacy fallback`, async t => {
+    const { api, discoveredTokens, sent } = await fixture(t);
+    const suffix = provider.toUpperCase() + '_TOKEN_COMPAT';
+    const preferred = 'POSTBOX_' + suffix;
+    const legacy = 'GROWTH_' + suffix;
+    for (const key of [preferred, legacy]) {
+      const prior = process.env[key];
+      t.after(() => {
+        if (prior === undefined) delete process.env[key];
+        else process.env[key] = prior;
+      });
+      delete process.env[key];
+    }
+
+    const id = 'token-compat';
+    const { account } = await api('accounts', {
+      id, name: 'Fixture account', provider, plan: 'free', remoteId: provider === 'buffer' ? 'org-fixture' : '123',
+    });
+    assert.equal(account.env, preferred);
+    assert.equal(account.ready, false);
+
+    const discover = status => api(`accounts/${id}/discover`, {}, status);
+    const state = () => api('state');
+    process.env[legacy] = '  fixture-old  ';
+    await discover(200);
+    assert.equal((await state()).accounts[0].ready, true);
+
+    let channel;
+    if (provider === 'buffer') {
+      ({ channel } = await api('channels', {
+        brandId: 'tide', network: 'threads', name: 'Fixture feed', accountId: id, targetId: 'org-fixture0',
+      }));
+      assert.equal(channel.canBuffer, true);
+    }
+
+    process.env[preferred] = '  ';
+    await discover(400);
+    const disabled = await state();
+    assert.equal(disabled.accounts[0].ready, false);
+    if (channel) assert.equal(disabled.brands[0].channels.find(item => item.id === channel.id).canBuffer, false);
+
+    process.env[preferred] = '  fixture-new  ';
+    await discover(200);
+    delete process.env[legacy];
+    await discover(200);
+    const enabled = await state();
+    assert.equal(enabled.accounts[0].ready, true);
+    assert.deepEqual(discoveredTokens, ['fixture-old', 'fixture-new', 'fixture-new']);
+    if (channel) {
+      assert.equal(enabled.brands[0].channels.find(item => item.id === channel.id).canBuffer, true);
+      const { idea } = await api('ideas', { brandId: 'tide', title: 'Fixture idea' }, 201);
+      let { draft } = await api('drafts', { ideaId: idea.id, channel: channel.id, text: 'Fixture draft' }, 201);
+      for (const action of ['submit', 'approve', 'buffer']) {
+        ({ draft } = await api(`drafts/${draft.id}/${action}`, { version: draft.version }));
+      }
+      assert.equal(draft.status, 'buffer_draft');
+      assert.equal(sent[0].token, 'fixture-new');
+    }
+  });
+}

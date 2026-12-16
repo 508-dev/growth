@@ -355,7 +355,7 @@ test('enforces channel limits on approval and send while allowing drafts over th
 
 test('hands off an unscheduled approved draft using its account token and reconciles back to approved', async t => {
   useTestToken(t, 'BUFFER_TOKEN', 'fictional-legacy-token');
-  useTestToken(t, 'GROWTH_BUFFER_TEST_ACCOUNT', 'fictional-account-token');
+  useTestToken(t, 'POSTBOX_BUFFER_TEST_ACCOUNT', 'fictional-account-token');
   const requests = [];
   const outcomes = [
     { status: 'rejected', message: 'Rejected fixture' },
@@ -430,7 +430,7 @@ test('applies both the Bluesky grapheme and UTF-8 byte caps', async t => {
 });
 
 test('weighted links determine approval and Buffer eligibility without altering the submitted text', async t => {
-  useTestToken(t, 'GROWTH_BUFFER_LINKS', 'mock-profile');
+  useTestToken(t, 'POSTBOX_BUFFER_LINKS', 'mock-profile');
   const deliveries = [];
   const targets = ['linkedin', 'bluesky'].map(network => ({ id: network, network, name: network }));
   const { api, idea, act } = await fixture(t, async request => {
