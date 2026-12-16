@@ -1,4 +1,4 @@
-# Editorial API v1
+# Postbox API v1
 
 Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
 
@@ -9,7 +9,7 @@ An intake worker can read its own scoped key from the environment. Keep credenti
 ```js
 const base = "http://127.0.0.1:3080/api/v1";
 const headers = {
-  Authorization: "Bearer " + process.env.GROWTH_KEY,
+  Authorization: "Bearer " + process.env.POSTBOX_KEY,
   "Content-Type": "application/json",
 };
 const response = await fetch(base + "/ideas", {

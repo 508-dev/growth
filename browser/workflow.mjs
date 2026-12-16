@@ -10,7 +10,7 @@ import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
 
 async function desk(t, { sendBuffer, discover, separate = false, timers = false } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'growth-browser-'));
+  const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
   const config = newInstance(structuredClone(demoBrands));
   if (separate) config.brands[0].overview = false;
   if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
@@ -39,11 +39,15 @@ async function desk(t, { sendBuffer, discover, separate = false, timers = false 
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const capture = async name => {
-    if (process.env.GROWTH_SCREENSHOTS === '1') {
+    if ((process.env.POSTBOX_SCREENSHOTS ?? process.env.GROWTH_SCREENSHOTS) === '1') {
       await page.screenshot({ path: 'docs/images/' + name + '.png', animations: 'disabled', fullPage: name === 'reminders' });
     }
   };
   await page.goto('http://127.0.0.1:' + app.server.address().port);
+  assert.equal(await page.title(), 'Postbox · Social calendar');
+  assert.equal((await page.innerText('.wordmark')).trim(), 'Postbox');
+  assert.equal(await page.getAttribute('link[rel="icon"]', 'href'), '/postbox.svg');
+  assert.ok(await page.locator('.wordmark img').evaluate(img => img.naturalWidth > 0));
   await page.fill('#token', token);
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
@@ -53,6 +57,7 @@ async function desk(t, { sendBuffer, discover, separate = false, timers = false 
 
 test('owner plans, approves and hands off a manual idea in the browser', async t => {
   const { page, capture } = await desk(t);
+  assert.equal(await page.innerText('#week-title'), 'This week’s posts');
   await page.click('.wordmark');
   await capture('week');
   await page.click('#agenda .gap');
@@ -95,6 +100,8 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await capture('mobile');
   await page.click('#sign-out');
+  assert.equal(await page.inputValue('#token'), '');
+  await capture('signin');
   assert.equal(await page.textContent('#queue'), '');
 });
 
@@ -166,7 +173,7 @@ test('overview excludes busy brands until deliberately selected', async t => {
 });
 
 test('configure accounts and hand an approved draft to the chosen Buffer channel', async t => {
-  const env = 'GROWTH_BUFFER_HARBOUR';
+  const env = 'POSTBOX_BUFFER_HARBOUR';
   const previous = process.env[env];
   process.env[env] = 'mock-harbour';
   t.after(() => {
@@ -192,12 +199,15 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
     await page.fill('#account-id', id);
     await page.fill('#account-name', name);
     await page.fill('#account-remote-id', remoteId);
+    const variable = 'POSTBOX_' + provider.toUpperCase() + '_' + id.toUpperCase();
+    assert.ok((await page.innerText('#account-env-guide')).includes(variable));
     await confirm();
     await page.waitForSelector('#add-account');
+    assert.ok((await page.innerText('#drawer-object')).includes(variable));
   }
   await add('buffer', 'harbour', 'Harbour desk', 'org-harbour');
   await add('metricool', 'print', 'Print studio', '123');
-  const other = 'GROWTH_BUFFER_ISLANDS';
+  const other = 'POSTBOX_BUFFER_ISLANDS';
   const previousOther = process.env[other];
   process.env[other] = 'mock-islands';
   t.after(() => {

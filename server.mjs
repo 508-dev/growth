@@ -9,6 +9,7 @@ import { createCatalog } from './catalog.mjs';
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
