@@ -74,6 +74,13 @@ jobs:
             echo "revision=$revision"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
+      - name: Isolate Docker configuration for publishing
+        if: steps.release.outputs.revision != ''
+        shell: bash
+        run: |
+          docker_config="$RUNNER_TEMP/postbox-publish-docker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$docker_config"
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
       - name: Sign in to GHCR
         if: steps.release.outputs.revision != ''
         env:
