@@ -29,7 +29,22 @@ const { idea, duplicate } = await response.json();
 
 `POST /api/v1/ideas` requires a title (160 characters maximum) and brand ID. The brief (`body`, 8,000 characters) and expiry are optional. Omit both source and externalId for manual ideas. Supply both for events. A unique brand, source and external ID creates an immutable idea (201). Replaying that key returns the original idea with `duplicate: true` (200) even after expiry. Use a fresh external ID for a materially different offer. Expired events cannot advance to handoff. Archive stale drafts or resolve an uncertain outcome if needed.
 
-`POST /api/v1/drafts` accepts `{"ideaId":"…","channel":"threads","text":"…"}` and returns `{draft}` (201). Channel values are `instagram`, `threads`, `facebook_page`, `linkedin`, `facebook_group`, `reddit`, and `email`. Multiple independent variants are allowed. Only external idea intake deduplicates by key. Check state before repeating a draft creation after a lost response.
+`POST /api/v1/drafts` accepts `{"ideaId":"…","channel":"threads","text":"…"}` and returns `{draft}` (201). Use a destination ID from the idea brand's `channels` in state. Built-ins retain `instagram`, `threads`, `facebook_page`, `linkedin`, `facebook_group`, `reddit`, and `email`. Multiple independent variants are allowed. Only external idea intake deduplicates by key. Check state before repeating draft creation after a lost response.
+
+## Manage destinations
+
+State includes the `networks` catalog and per-brand `channels`. Use each channel's `network`, `limit`, `unit` and optional `maxBytes` for previews, `archived` to filter new draft choices and `canBuffer` for delivery capability. The owner also receives `accounts`, including `env` (server variable name), `ready` (token configured), `count` (active mappings) and previously discovered `targets`. No token values are returned. Only the owner can call the following POST endpoints.
+
+| Path under `/api/v1` | JSON body | Result |
+| --- | --- | --- |
+| `accounts` | `{"id":"harbour","name":"Harbour desk","provider":"buffer","plan":"free","remoteId":"<organization-id>"}` | `{account}` |
+| `accounts` | `{"id":"print","name":"Print studio","provider":"metricool","remoteId":"123"}` | `{account}` |
+| `accounts/{id}/discover` | `{}` | `{targets}` with IDs, names and networks |
+| `channels` | `{"brandId":"tide","name":"Ferry updates","network":"threads","accountId":"harbour","targetId":"<discovered-id>"}` | `{channel}` |
+| `channels` | `{"brandId":"tide","name":"Field notes","network":"custom","limit":600}` | `{channel}` |
+| `channels/{id}/archive` or `accounts/{id}/archive` | `{}` | `{"ok":true}` |
+
+Profile IDs start with a lowercase letter and contain up to 32 lowercase letters, digits or hyphens. They cannot be reused. Buffer requires a declared plan (`free` or `paid`) and a discovered compatible channel. Metricool takes a numeric user ID as a string and an optional discovered brand target. Resolve pending Buffer handoffs before archiving a destination. Archive linked destinations before archiving the account. These operations affect only the local catalog.
 
 ## Read and act
 
@@ -47,8 +62,8 @@ Send `POST /api/v1/drafts/{id}/{action}` with `{"version":1}` using the actual c
 | approve | | Review to approved |
 | schedule | scheduledAt | Approved or scheduled to scheduled, future and before expiry |
 | handoff | | Scheduled to handed_off after manual confirmation |
-| buffer | | Scheduled through sending to buffer_draft, scheduled on rejection or uncertain |
-| resolve | found, boolean | Uncertain to buffer_draft if found, otherwise scheduled |
+| buffer | | Approved or scheduled through sending to buffer_draft. Rejection restores prior state. Ambiguous results become uncertain |
+| resolve | found, boolean | Uncertain to buffer_draft if found, otherwise restore approval or schedule |
 | archive | | Close an active draft, even after expiry |
 
 Errors use `{error:{code,message}}`. Recheck credentials on 401. Stop on forbidden actions (403) or missing or inaccessible objects (404). Correct invalid input (400, 413, 415). Refresh state on conflicts (409) and review the changed copy before proceeding. After transport errors, inspect state and any external destination before another attempt. Never automatically retry handoffs.

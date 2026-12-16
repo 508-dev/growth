@@ -199,10 +199,11 @@ function textUsage(text, destination) {
   else count = Array.from(text).length;
   const over = limit != null && count > limit;
   const overBytes = maxBytes != null && bytes > maxBytes;
-  const counts = [limit == null ? count + ' ' + (unit || 'characters') : count + ' / ' + limit + ' ' + unit];
+  const format = (n, units) => n + ' ' + (n === 1 ? units.slice(0, -1) : units);
+  const counts = [limit == null ? format(count, unit || 'characters') : count + ' / ' + limit + ' ' + unit];
   if (maxBytes != null) counts.push(bytes + ' / ' + maxBytes + ' UTF-8 bytes');
-  if (over) counts.push((count - limit) + ' ' + unit + ' over the limit');
-  if (overBytes) counts.push((bytes - maxBytes) + ' bytes over the limit');
+  if (over) counts.push(format(count - limit, unit) + ' over the limit');
+  if (overBytes) counts.push(format(bytes - maxBytes, 'bytes') + ' over the limit');
   return { over: over || overBytes, text: counts.join(' · ') };
 }
 

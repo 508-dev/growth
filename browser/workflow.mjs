@@ -9,16 +9,16 @@ import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
 
-async function desk(t, { sendBuffer, separate = false } = {}) {
+async function desk(t, { sendBuffer, discover, separate = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'growth-browser-'));
   const config = newInstance(structuredClone(demoBrands));
   if (separate) config.brands[0].overview = false;
-  if (sendBuffer) config.brands[0].buffer = { threads: 'test-channel' };
+  if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
   const token = provision(config, 'owner', 'owner', []);
   const dbPath = join(dir, 'test.sqlite');
   const now = new Date('2030-06-03T17:00:00Z');
   await seedDemo({ config, dbPath, token, now });
-  const app = createApp({ config, dbPath, sendBuffer, clock: () => now });
+  const app = createApp({ config, dbPath, sendBuffer, discover, clock: () => now });
   t.after(async () => {
     await new Promise(resolve => app.server.close(resolve));
     app.close();
@@ -162,4 +162,97 @@ test('overview excludes busy brands until deliberately selected', async t => {
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
   assert.equal(await filter.inputValue(), '@overview');
+});
+
+test('configure accounts and hand an approved draft to the chosen Buffer channel', async t => {
+  const env = 'GROWTH_BUFFER_HARBOUR';
+  const previous = process.env[env];
+  process.env[env] = 'mock-harbour';
+  t.after(() => {
+    if (previous === undefined) delete process.env[env];
+    else process.env[env] = previous;
+  });
+  const sent = [];
+  const { page, capture } = await desk(t, {
+    discover: async ({ remoteId }) => {
+      if (remoteId !== 'org-harbour') throw new Error('Unavailable');
+      return [{ id: 'bay', name: '@tideatlas', network: 'threads' }];
+    },
+    sendBuffer: async input => {
+      sent.push(input);
+      return { status: 'success', id: 'example-581' };
+    },
+  });
+  await page.click('#manage-channels');
+  const confirm = () => page.click('#drawer-form button.primary');
+  async function add(provider, id, name, remoteId) {
+    await page.click('#add-account');
+    await page.selectOption('#account-provider', provider);
+    await page.fill('#account-id', id);
+    await page.fill('#account-name', name);
+    await page.fill('#account-remote-id', remoteId);
+    await confirm();
+    await page.waitForSelector('#add-account');
+  }
+  await add('buffer', 'harbour', 'Harbour desk', 'org-harbour');
+  await add('metricool', 'print', 'Print studio', '123');
+  const other = 'GROWTH_BUFFER_ISLANDS';
+  const previousOther = process.env[other];
+  process.env[other] = 'mock-islands';
+  t.after(() => {
+    if (previousOther === undefined) delete process.env[other];
+    else process.env[other] = previousOther;
+  });
+  await add('buffer', 'islands', 'Island desk', 'org-islands');
+  await page.click('[data-discover-account="islands"]');
+  await page.locator('#drawer-error').filter({ hasText: /Discovery failed/ }).waitFor();
+  await page.waitForFunction(() => {
+    const { top, bottom } = document.getElementById('drawer-error').getBoundingClientRect();
+    return top >= 0 && bottom <= innerHeight;
+  });
+  await page.click('[data-discover-account="harbour"]');
+  await page.locator('#drawer-object .notice').filter({ hasText: /Discovered/ }).waitFor();
+  await page.click('#add-destination');
+  await page.fill('#destination-name', 'Ferry updates');
+  await page.selectOption('#destination-network', 'threads');
+  await page.selectOption('#destination-account', 'harbour');
+  await page.selectOption('#destination-target', 'bay');
+  await confirm();
+  await page.waitForSelector('#add-destination');
+  await page.locator('#drawer').evaluate(element => { element.scrollTop = 0; });
+  await capture('accounts');
+  await page.click('#close-drawer');
+  await page.locator('#ideas .card').filter({ hasText: 'Fare alert' }).click();
+  const option = page.locator('#draft-channel option').filter({ hasText: 'Ferry updates' });
+  await page.selectOption('#draft-channel', await option.getAttribute('value'));
+  await page.fill('#draft-text', `Northbay for the weekend? The midweek ferry is back at $84 round trip. ⛴️
+
+Take the early boat for a whole day on the coast. From the pier, follow the blue trail past the old lighthouse to the sheltered beach. Pack a picnic and leave time for a stop at the market on the way back.
+
+The fare covers a passenger ticket in both directions. Check seats, departure dates and the last return sailing before you book. Fares may change as the boat fills up.
+
+Save this route for your next coastal getaway.`);
+  assert.match(await page.innerText('#draft-text-count'), /501.*500.*bytes.*1 byte over/);
+  await confirm();
+  const act = async action => {
+    await page.click('[data-action="' + action + '"]');
+    await confirm();
+    await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
+  };
+  await act('submit');
+  assert.equal(await page.isDisabled('[data-action="approve"]'), true);
+  await capture('limit');
+  await page.click('[data-action="edit"]');
+  await page.fill('#edit-text', 'Northbay ferry · midweek fares are back. Check seats before booking.');
+  await confirm();
+  await act('submit');
+  await act('approve');
+  await page.click('[data-action="buffer"]');
+  await capture('buffer');
+  await confirm();
+  await page.getByText(/Buffer draft ID.*example-581/).waitFor();
+  await capture('saved');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].channelId, 'bay');
+  assert.equal(sent[0].network, 'threads');
 });

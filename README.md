@@ -62,15 +62,44 @@ When some brands are separate, sign-in opens [**Overview**](docs/images/overview
 
 This is a shared display preference. Permissions and API results stay the same. Check separate brands for due items and unresolved handoffs, or use the summary API for counts across all authorized brands.
 
-## Channel boundaries
+## Add destinations and provider accounts
 
-Instagram, Threads, Facebook Pages, LinkedIn, Facebook Groups, Reddit and email all support manual text handoff. Include subject lines, community instructions and asset notes in the copy as appropriate. Check media, destination, current terms, character limits and time-sensitive claims in the destination tool. Growth stores text only.
+An owner can open [**Channels**](docs/images/accounts.png) and choose **Add destination** as often as needed. For example, give one brand two newsletters and three community groups. Choose **Custom** for another manual workflow. Use distinct names within a brand. Each draft keeps its original destination. Archive an incorrect mapping and make a new one. Archiving a mapping in Growth leaves the provider connection unchanged.
 
-**Optional Buffer drafts** are available for Threads and LinkedIn text. Leave disabled to stay fully local. To enable, set `BUFFER_TOKEN` privately in the service environment and add a `buffer` object to the corresponding brand in config, e.g. `"buffer": {"threads": "<channel-id>"}`. Verify the channel belongs to that brand. The owner has to explicitly send each scheduled draft. The server uses the [official draft mutation](https://developers.buffer.com/examples/create-draft-post.html) with `saveToDraft: true`. Only the draft text and destination go to Buffer. Scheduling in Growth does not schedule anything there.
+To use a provider account you already manage, follow these steps for each independent account.
 
-Growth makes one request per attempt. Observe [Buffer's current limits](https://developers.buffer.com/guides/api-limits.html) across all clients sharing the key. A definite rejection leaves the item scheduled. After a timeout, uncertain response or interrupted request, check Buffer before resolving the item as found or absent. Inspect the correct account and allow time for a pending request to settle. An incorrect absent confirmation can lead to a duplicate on a subsequent manual retry. Tests use a simulated transport only.
+1. Choose **Add provider account**. Enter a short local ID, a display name and either a Buffer organization ID and plan or a Metricool user ID. This saves a local profile. It does not connect a social network or purchase a plan.
+2. Set the server environment variable shown for that profile and restart Growth. For example, a Buffer profile named `harbour` uses `GROWTH_BUFFER_HARBOUR`. A Metricool profile named `print` uses `GROWTH_METRICOOL_PRINT`. Keep keys out of config files, screens and source control. A configured key still needs the right provider permissions.
+3. Choose **Discover targets** to request the current list. Growth saves the matching names and IDs locally. Refresh discovery after provider changes. Only the owner can browse the account list. Authorized collaborators see the account and target labels for their brand's mapped destinations.
+4. In **Add destination**, choose the brand, network, account and target. Select that destination when creating a new draft. Verify the destination before approving.
 
-**Metricool** provides an [MCP connector and a separate API with different plan requirements](https://help.metricool.com/plans-add-ons-and-api-access-explained-xux1u). MCP availability does not grant API access. Growth implements neither connection. Use manual handoff and follow the service's plan limits.
+### Buffer drafts
+
+After approval, the owner can choose [**Send to Buffer drafts**](docs/images/buffer.png) immediately or after scheduling. Growth sends one text draft to the chosen account via the [official draft mutation](https://developers.buffer.com/examples/create-draft-post.html) with `saveToDraft: true`. A [successful response](docs/images/saved.png) records its Buffer ID. No automatic posting, thread splitting, retries or account switching.
+
+Each profile marked Free permits up to three active Buffer destinations across all brands. This is a local check against the declared plan. Buffer controls actual connected channels, lifetime limits, [plan access](https://support.buffer.com/en-us/articles/buffer-pricing-and-features-6pJrOPuzIt) and [API quotas](https://developers.buffer.com/guides/api-limits.html). Growth only maps existing channels. A definite rejection restores the prior approval or schedule. For an uncertain outcome, [check Buffer and record whether the draft exists](docs/images/reconcile.png) before any retry.
+
+Existing `brand.buffer` mappings for Threads and LinkedIn with `BUFFER_TOKEN` still work separately as Default Buffer. Use named accounts for new mappings. Avoid mixing the two configuration methods for the same account.
+
+### Text limits
+
+The editor counts while you type. You can save [over-limit work](docs/images/limit.png), but must shorten it for approval and Buffer handoff. These defaults follow [Buffer's published limits](https://support.buffer.com/en-us/articles/character-limits-for-each-social-network-mNDqsEV9Nf) for plain text or standard captions.
+
+| Network | Default limit | Handoff |
+| --- | --- | --- |
+| Threads | 500 UTF-8 bytes | Buffer draft or manual |
+| LinkedIn | 3,000 characters | Buffer draft or manual |
+| Facebook Pages | 5,000 characters | Buffer draft or manual |
+| Bluesky | [300 graphemes and 3,000 UTF-8 bytes](https://github.com/bluesky-social/atproto/blob/main/packages/api/lexicons/app/bsky/feed/post.json) | Buffer draft or manual |
+| Instagram | 2,200 caption characters | Manual with media in the destination tool |
+| Facebook Groups | 5,000 characters | Manual |
+| Reddit, email, custom | Set an optional local limit | Manual |
+
+A destination may specify a tighter limit. The editor also caps copy at 8,000 UTF-16 code units. Check media, links, topic, subject line and community rules in the destination tool. Provider-specific counting and policies can change.
+
+### Metricool
+
+Metricool accounts support manual handoff with an optional [read-only brand lookup](https://help.metricool.com/basic-guide-for-api-integration-r97af). Select a discovered brand or use the account label alone. API access depends on the [Metricool plan](https://help.metricool.com/plans-add-ons-and-api-access-explained-xux1u). MCP access is separate. Growth makes no Metricool write calls.
 
 ## Verify
 
