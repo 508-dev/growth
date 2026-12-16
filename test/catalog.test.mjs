@@ -251,6 +251,19 @@ test('owner manages file tokens and environment variables take precedence even w
   assert.equal((await accountState()).tokenSource, 'file');
   await api(endpoint, { token: null });
   assert.equal((await accountState()).tokenSource, null);
+  await api(endpoint, { token: 'fixture-file' });
+  const { channel } = await api('channels', {
+    brandId: 'tide', name: 'Fixture destination', network: 'threads', accountId: id, targetId: 'fixture-org0',
+  });
+  process.env[account.env] = 'fixture-override';
+  await api(`accounts/${id}/archive`, {}, 403, editor);
+  await api(`accounts/${id}/archive`, {}, 409);
+  assert.equal(tokens.get(`buffer/${id}`), 'fixture-file');
+  assert.equal((await accountState()).archived, false);
+  await api(`channels/${channel.id}/archive`, {});
   await api(`accounts/${id}/archive`, {});
+  assert.equal(tokens.has(`buffer/${id}`), false);
+  assert.equal(process.env[account.env], 'fixture-override');
+  assert.equal((await accountState()).archived, true);
   await api(endpoint, { token: 'fixture-file' }, 404);
 });

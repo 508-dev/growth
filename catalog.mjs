@@ -195,11 +195,13 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
 
   async function archive(type, id) {
     if (type === 'accounts') {
-      await getAccount(id);
+      const account = await getAccount(id);
       if (await sql('SELECT 1 FROM destinations WHERE accountId=? AND archived=0').get(id)) {
         conflict('Archive this account’s destinations first.');
       }
-      await sql("UPDATE accounts SET archived=1,targets='[]' WHERE id=?").run(id);
+      const result = await sql("UPDATE accounts SET archived=1,targets='[]' WHERE id=? AND archived=0").run(id);
+      if (!result.changes) throw new HttpError(404, 'not_found', 'Active account not found.');
+      admin?.setToken(account.provider, id, null, HttpError);
     } else {
       if (await sql("SELECT 1 FROM drafts WHERE channel=? AND status IN ('sending','uncertain')").get(id)) {
         conflict('Resolve pending Buffer outcomes before archiving this destination.');
