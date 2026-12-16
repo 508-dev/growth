@@ -26,7 +26,9 @@ const historyLabels = {
   approve: 'Approved', request_changes: 'Requested changes', schedule: 'Set schedule',
   handoff: 'Confirmed manual handoff', buffer: 'Requested Buffer draft',
   buffer_draft: 'Saved to Buffer drafts', buffer_rejected: 'Buffer rejected draft',
-  buffer_uncertain: 'Buffer outcome unconfirmed', resolve: 'Recorded Buffer outcome', archive: 'Archived',
+  buffer_uncertain: 'Buffer outcome unconfirmed', resolve: 'Recorded Buffer outcome',
+  resolve_found: 'Confirmed draft in Buffer', resolve_absent: 'Confirmed draft absent from Buffer',
+  archive: 'Archived',
 };
 
 let token = '';
@@ -63,8 +65,12 @@ async function api(path, payload) {
     body: payload === undefined ? undefined : JSON.stringify(payload),
     cache: 'no-store',
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error?.message || 'The request failed.');
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message = result?.error?.message;
+    throw new Error(typeof message === 'string' && message ? message : 'The request failed.');
+  }
+  if (!result || typeof result !== 'object') throw new Error('The server returned an unexpected response.');
   return result;
 }
 
@@ -95,9 +101,9 @@ setInterval(async () => {
   try {
     const next = await api('/state');
     if (session !== sessionVersion || !canRefreshReminders()) return;
-    if (JSON.stringify({ ...state, now: next.now }) === JSON.stringify(next)) return;
+    const changed = JSON.stringify({ ...state, now: next.now }) !== JSON.stringify(next);
     state = next;
-    render();
+    if (changed) render();
   } catch {
     // Leave the current workspace intact during a transient network outage.
   } finally {
@@ -121,11 +127,9 @@ function brandFor(id) {
 }
 
 function brandTone(brand) {
-  if (brand.id === 'tide') return 'blue';
-  if (brand.id === 'fern') return 'green';
-  const tones = ['plum', 'ochre', 'green', 'blue'];
-  let hash = 0;
-  for (const character of brand.id) hash = ((hash * 31) + character.codePointAt(0)) >>> 0;
+  const tones = ['plum', 'blue', 'green', 'ochre'];
+  let hash = 2166136261;
+  for (const character of brand.id) hash = (Math.imul(hash, 16777619) ^ character.codePointAt(0)) >>> 0;
   return tones[hash % tones.length];
 }
 
@@ -225,10 +229,16 @@ function render() {
   const review = drafts.filter((draft) => draft.status === 'review' && !draft.expired);
   const reminders = get('reminders');
   reminders.replaceChildren();
-  reminders.hidden = !due.length && !review.length;
-  for (const [items, label, className] of [[due, 'Due for handoff', 'due-reminder'], [review, 'In review', 'review-reminder']]) {
+  const uncertain = drafts.filter((draft) => draft.status === 'uncertain');
+  const groups = [
+    [uncertain, 'to reconcile', 'due-reminder'],
+    [due, 'due for handoff', 'due-reminder'],
+    [review, 'in review', 'review-reminder'],
+  ];
+  reminders.hidden = groups.every(([items]) => !items.length);
+  for (const [items, label, className] of groups) {
     if (!items.length) continue;
-    const link = button(items.length + ' ' + label.toLowerCase() + ' →', () => {
+    const link = button(items.length + ' ' + label + ' →', () => {
       const target = get('queue').querySelectorAll('.card');
       const match = Array.from(target).find((card) => card.dataset.draftId === items[0].id);
       match?.focus();
@@ -247,7 +257,12 @@ function render() {
     if (idea.expired) card.append(badge('Expired', 'attention'));
     return card;
   }));
-  const priority = (draft) => draft.expired ? 3 : draft.due || draft.status === 'uncertain' ? 0 : draft.status === 'review' ? 1 : 2;
+  const priority = (draft) => {
+    if (draft.status === 'uncertain') return 0;
+    if (draft.expired) return 4;
+    if (draft.due) return 1;
+    return draft.status === 'review' ? 2 : 3;
+  };
   get('queue').replaceChildren(...[...drafts].sort((a, b) => priority(a) - priority(b) || b.updatedAt.localeCompare(a.updatedAt)).map((draft) => {
     const card = button('', () => openDraft(draft.id), 'card');
     const meta = node('span', null, 'meta');
@@ -320,16 +335,29 @@ async function write(path, payload, onSuccess) {
       }
       return;
     }
-    const rejected = path.endsWith('/buffer') && result.draft?.status === 'scheduled';
-    const rejection = 'Buffer rejected this draft. It remains scheduled for handoff.';
+    const bufferStatus = path.endsWith('/buffer') ? result.draft?.status : null;
+    const bufferGuidance = {
+      scheduled: 'Buffer rejected this draft. It remains scheduled for handoff.',
+      uncertain: 'Buffer may have received this draft. Check Buffer and record the outcome before trying another handoff.',
+    };
+    const bufferMessage = bufferGuidance[bufferStatus] &&
+      (typeof result.message === 'string' && result.message.trim() ? result.message : bufferGuidance[bufferStatus]);
     try {
       await refresh(false);
       onSuccess(result);
       notice('');
-      if (rejected) get('drawer-error').textContent = rejection;
+      if (bufferMessage) get('drawer-error').textContent = bufferMessage;
     } catch {
-      dialog.close();
-      notice(rejected ? rejection + ' Refresh to load the latest workspace.' : 'Saved. Refresh to load the latest workspace.');
+      if (bufferMessage) {
+        state.drafts = state.drafts.map((draft) => draft.id === result.draft.id ? result.draft : draft);
+        render();
+        onSuccess(result);
+        get('drawer-error').textContent = bufferMessage;
+        notice('Refresh to load the latest workspace.');
+      } else {
+        dialog.close();
+        notice('Saved. Refresh to load the latest workspace.');
+      }
     }
   } finally {
     writing = false;
@@ -386,6 +414,8 @@ function renderDraftContext(id) {
   if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
   target.append(meta, node('p', draft.text, 'prose'));
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
+  const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
+  if (expiresAt) target.append(node('p', (draft.expired ? 'Idea expired ' : 'Idea expires ') + displayTime(expiresAt, brand.timezone), 'subtle'));
   if (draft.note) target.append(node('p', 'Review note · ' + draft.note, 'prose'));
   if (draft.bufferId) target.append(node('p', 'Buffer draft ID · ' + draft.bufferId, 'subtle'));
   const actions = node('div', null, 'actions');
@@ -452,7 +482,13 @@ function showAction(draft, action, name) {
     const input = field(form, 'scheduled-at', 'Date and time (UTC)', node('input'));
     input.type = 'datetime-local';
     input.required = true;
-    input.min = new Date(Math.ceil(Date.now() / 60000) * 60000).toISOString().slice(0, 16);
+    const minute = 60000;
+    const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
+    input.min = new Date((Math.floor(Date.parse(state.now) / minute) + 1) * minute).toISOString().slice(0, 16);
+    if (expiresAt) {
+      const brand = brandFor(draft.brandId);
+      form.append(node('p', 'Schedule before the idea expires on ' + displayTime(expiresAt, brand.timezone) + '.', 'subtle'));
+    }
     if (draft.scheduledAt) input.value = draft.scheduledAt.slice(0, 16);
     const local = node('p', '', 'subtle');
     local.setAttribute('aria-live', 'polite');
@@ -467,8 +503,12 @@ function showAction(draft, action, name) {
     preview();
     payload = () => {
       const time = utc();
-      if (!Number.isFinite(time.getTime()) || time <= new Date()) {
+      if (!Number.isFinite(time.getTime()) || time.getTime() <= Date.parse(state.now)) {
         get('drawer-error').textContent = 'Choose a future UTC time.';
+        return null;
+      }
+      if (expiresAt && time.getTime() >= Date.parse(expiresAt)) {
+        get('drawer-error').textContent = 'Choose a UTC time before the idea expires.';
         return null;
       }
       return { scheduledAt: time.toISOString() };
