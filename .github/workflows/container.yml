@@ -26,6 +26,12 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npx --no-install playwright-core install --with-deps chromium
+      - name: Isolate Docker configuration for public pulls
+        shell: bash
+        run: |
+          docker_config="$RUNNER_TEMP/postbox-smoke-docker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$docker_config"
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
       - name: Fetch pinned PostgreSQL image
         run: docker compose pull db
       - run: npm run test:postgres
