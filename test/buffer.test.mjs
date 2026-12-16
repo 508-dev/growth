@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sendBufferDraft } from '../buffer.mjs';
+import { countText, discoverTargets, networks, sendBufferDraft } from '../buffer.mjs';
 
 const input = {
   token: 'fictional-test-token',
   channelId: 'fictional-channel',
+  network: 'threads',
   text: 'Field notes from a moonlit garden.\n"Watch the moths."',
 };
 const success = { data: { createPost: { __typename: 'PostActionSuccess', post: { id: 'draft-1' } } } };
@@ -60,6 +61,9 @@ const outcomes = [
   ['top-level GraphQL validation code', 'uncertain', () => Response.json({
     errors: [{ message: input.token, extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }],
   })],
+  ['typed ambiguous error', 'uncertain', () => Response.json({
+    data: { createPost: { __typename: 'UnexpectedError', message: input.token } },
+  })],
   ['typed mutation error', 'rejected', () => Response.json({
     data: { createPost: { __typename: 'InvalidInputError', message: input.token } },
   })],
@@ -100,3 +104,147 @@ for (const phase of ['fetch', 'body']) {
     assert.equal(signal.aborted, true);
   });
 }
+
+test('counts raw text as UTF-8 bytes, Unicode code points, or graphemes', () => {
+  const text = ' e\u0301👩‍💻\r\n';
+  assert.equal(countText(text, 'bytes'), 17);
+  assert.equal(countText(text, 'characters'), 8);
+  assert.equal(countText(text, 'graphemes'), 4);
+  assert.deepEqual(networks.map(({ id, limit, unit, buffer }) => [id, limit, unit, buffer]), [
+    ['instagram', 2200, 'characters', false],
+    ['threads', 500, 'bytes', true],
+    ['facebook_page', 5000, 'characters', true],
+    ['linkedin', 3000, 'characters', true],
+    ['facebook_group', 5000, 'characters', false],
+    ['reddit', null, 'characters', false],
+    ['email', null, 'characters', false],
+    ['bluesky', 300, 'graphemes', true],
+    ['custom', null, 'characters', false],
+  ]);
+});
+
+for (const network of ['facebook_page', 'bluesky', 'linkedin']) {
+  test(`sends a text-only ${network} draft`, async () => {
+    const result = await sendBufferDraft({
+      ...input, network,
+      fetchImpl: async (_url, request) => {
+        const { input: post } = JSON.parse(request.body).variables;
+        assert.equal(post.saveToDraft, true);
+        assert.deepEqual(post.metadata, network === 'facebook_page'
+          ? { facebook: { type: 'post', annotations: [] } }
+          : undefined);
+        assert.deepEqual(post.assets, []);
+        return Response.json(success);
+      },
+    });
+    assert.equal(result.status, 'success');
+  });
+}
+
+test('rejects manual, unknown, and missing networks before fetching', async () => {
+  for (const network of ['instagram', 'facebook_group', 'reddit', 'email', 'custom', 'twitter', undefined]) {
+    const result = await sendBufferDraft({ ...input, network, fetchImpl: () => assert.fail('Unexpected fetch') });
+    assert.equal(result.status, 'rejected');
+  }
+});
+
+test('rejects over-limit Buffer text before fetching and permits the exact limit', async () => {
+  for (const [network, text] of [
+    ['threads', 'é'.repeat(250)],
+    ['linkedin', '💡'.repeat(3000)],
+    ['facebook_page', 'a'.repeat(5000)],
+    ['bluesky', '👩‍💻'.repeat(300)],
+  ]) {
+    const fetchImpl = async () => Response.json(success);
+    const atLimit = await sendBufferDraft({ ...input, network, text, fetchImpl });
+    assert.equal(atLimit.status, 'success');
+    const overLimit = await sendBufferDraft({
+      ...input, network, text: text + ' ', fetchImpl: () => assert.fail('Unexpected fetch'),
+    });
+    assert.equal(overLimit.status, 'rejected');
+  }
+});
+
+test('discovers connected, unlocked, supported Buffer channels only', async () => {
+  function channel(id, service, extra = {}) {
+    return { id, name: id, service, isLocked: false, isDisconnected: false, ...extra };
+  }
+  const result = await discoverTargets({
+    provider: 'buffer', token: input.token, remoteId: 'org-fixture',
+    fetchImpl: async (url, request) => {
+      assert.equal(url, 'https://api.buffer.com');
+      assert.equal(request.method, 'POST');
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.headers.Authorization, `Bearer ${input.token}`);
+      const { query, variables } = JSON.parse(request.body);
+      assert.match(query, /channels\(input: \$input\)/);
+      assert.deepEqual(variables, { input: { organizationId: 'org-fixture', filter: { isLocked: false } } });
+      return Response.json({ data: { channels: [
+        channel('pond', 'facebook', { type: 'page', displayName: 'Moonlit Pond' }),
+        channel('garden', 'threads'),
+        channel('forest', 'bluesky'),
+        channel('studio', 'linkedin'),
+        channel('group', 'facebook', { type: 'group' }),
+        channel('profile', 'facebook', { type: 'profile' }),
+        channel('locked', 'linkedin', { isLocked: true }),
+        channel('disconnected', 'threads', { isDisconnected: true }),
+        channel('manual', 'instagram'),
+        channel('unsupported', 'twitter'),
+      ] } });
+    },
+  });
+  assert.deepEqual(result, [
+    { id: 'pond', name: 'Moonlit Pond', network: 'facebook_page' },
+    { id: 'garden', name: 'garden', network: 'threads' },
+    { id: 'forest', name: 'forest', network: 'bluesky' },
+    { id: 'studio', name: 'studio', network: 'linkedin' },
+  ]);
+});
+
+test('discovers Metricool brands via a read-only request and normalizes IDs', async () => {
+  const targets = await discoverTargets({
+    provider: 'metricool', token: input.token, remoteId: '123',
+    fetchImpl: async (url, request) => {
+      assert.equal(url, 'https://app.metricool.com/api/admin/simpleProfiles?userId=123');
+      assert.equal(request.method, 'GET');
+      assert.equal(request.redirect, 'error');
+      assert.deepEqual(request.headers, { 'X-Mc-Auth': input.token });
+      assert.equal(request.body, undefined);
+      return Response.json([{ blogId: 42, label: 'Paper Garden' }, { id: '43', label: 'Lantern Trail' }]);
+    },
+  });
+  assert.deepEqual(targets, [
+    { id: '42', name: 'Paper Garden', network: null },
+    { id: '43', name: 'Lantern Trail', network: null },
+  ]);
+});
+
+test('discovery sanitizes redirects, HTTP failures, partial GraphQL results, and malformed bodies', async () => {
+  for (const response of [
+    () => Response.redirect('https://example.invalid'),
+    () => new Response(input.token, { status: 403 }),
+    () => Response.json({ data: { channels: [] }, errors: [{ message: input.token }] }),
+    () => new Response(input.token),
+    () => { throw new Error(input.token); },
+  ]) {
+    await assert.rejects(discoverTargets({
+      provider: 'buffer', token: input.token, remoteId: 'org-fixture', fetchImpl: response,
+    }), { message: 'Provider did not return a valid destination list.' });
+  }
+});
+
+test('discovery times out even while reading the response body', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let signal;
+  const result = discoverTargets({
+    provider: 'metricool', token: input.token, remoteId: '123',
+    fetchImpl: async (_url, request) => {
+      signal = request.signal;
+      return { status: 200, json: () => new Promise(() => {}) };
+    },
+  });
+  await Promise.resolve();
+  t.mock.timers.tick(10_000);
+  await assert.rejects(result, { message: 'Provider did not return a valid destination list.' });
+  assert.equal(signal.aborted, true);
+});
