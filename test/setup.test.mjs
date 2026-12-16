@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -85,4 +85,60 @@ test('a second server cannot recover pending work while the first is running', a
   assert.throws(() => execFileSync(process.execPath, ['cli.mjs', 'serve'], {
     env, stdio: 'pipe', timeout: 30_000,
   }), /Cannot lock data directory/);
+});
+
+test('a failed add preserves existing files and can be retried', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'growth-add-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
+    env: { GROWTH_DATA: data }, stdio: 'pipe',
+  });
+  run('init', 'press', 'Small Press', 'UTC');
+  const config = join(data, 'config.json');
+  const owner = join(data, 'owner.key');
+  const temp = config + '.new';
+  const editor = join(data, 'copydesk.key');
+  const originalConfig = readFileSync(config, 'utf8');
+  const originalOwner = readFileSync(owner, 'utf8');
+  const add = () => run('add', 'copydesk', 'editor', 'press');
+
+  writeFileSync(temp, 'existing temp');
+  assert.throws(add, /EEXIST/);
+  assert.equal(readFileSync(temp, 'utf8'), 'existing temp');
+  assert.throws(() => statSync(editor), { code: 'ENOENT' });
+  assert.equal(readFileSync(config, 'utf8'), originalConfig);
+
+  rmSync(temp);
+  writeFileSync(editor, 'existing key');
+  assert.throws(add, /EEXIST/);
+  assert.equal(readFileSync(editor, 'utf8'), 'existing key');
+  assert.equal(readFileSync(config, 'utf8'), originalConfig);
+
+  rmSync(editor);
+  add();
+  assert.equal(statSync(editor).mode & 0o077, 0);
+  assert.equal(readFileSync(owner, 'utf8') === originalOwner, true);
+  assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')).users.map(user => user.name), ['owner', 'copydesk']);
+  assert.throws(() => statSync(temp), { code: 'ENOENT' });
+});
+
+test('failed init rolls back its files and permits a retry', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'growth-init-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  const failure = join(dir, 'fail-rename.cjs');
+  writeFileSync(failure, `
+    require('node:fs').renameSync = () => { throw new Error('Simulated config rename failure'); };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const init = ['cli.mjs', 'init', 'press', 'Small Press', 'UTC'];
+  const options = { env: { GROWTH_DATA: data }, stdio: 'pipe' };
+
+  assert.throws(() => execFileSync(process.execPath, ['--require', failure, ...init], options),
+    /Simulated config rename failure/);
+  assert.throws(() => statSync(data), { code: 'ENOENT' });
+  execFileSync(process.execPath, init, options);
+  assert.equal(statSync(join(data, 'owner.key')).mode & 0o077, 0);
+  assert.throws(() => statSync(join(data, 'config.json.new')), { code: 'ENOENT' });
 });
