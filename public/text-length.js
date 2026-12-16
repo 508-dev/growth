@@ -46,7 +46,11 @@ export function measureText(text, { network, unit }) {
     const schemeEnd = candidate.indexOf('://') + 3;
     const address = candidate.slice(schemeEnd);
     const authority = address.split(/[/?#]/u, 1)[0];
-    if (!authority || /\\|%(?![\da-f]{2})/iu.test(candidate) || !URL.canParse(candidate)) continue;
+    if (!authority || /\\|%(?![\da-f]{2})/iu.test(candidate)) continue;
+    const url = URL.parse(candidate);
+    if (!url) continue;
+    const hostname = url.hostname.replace(/\.$/u, '');
+    if (!hostname.includes('.') && !hostname.startsWith('[')) continue;
 
     const host = authority.slice(authority.lastIndexOf('@') + 1);
     const remainder = address.slice(authority.length);

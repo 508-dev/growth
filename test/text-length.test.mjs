@@ -30,6 +30,24 @@ test('invalid and non-HTTP URLs retain their raw length', () => {
   assert.deepEqual(measureText(text, linkedin), { count: text.length, bytes: text.length, links: 0 });
 });
 
+test('single-label hosts stay raw even when other URL components contain dots', () => {
+  const text = 'https://word/longpath https://word/file.txt?q=a.b https://word./p https://名/a.b';
+  for (const destination of [linkedin, bluesky]) {
+    assert.deepEqual(measureText(text, destination), {
+      count: text.length, bytes: Buffer.byteLength(text), links: 0,
+    });
+  }
+});
+
+test('Unicode domains and valid IPv6 literals still receive link weighting', () => {
+  const text = 'https://雪。test/p https://[2001:db8::1]/p';
+  const bytes = Buffer.byteLength(text);
+  assert.deepEqual(measureText(text, linkedin), { count: 49, bytes, links: 2 });
+  assert.deepEqual(measureText(text, bluesky), {
+    count: '雪。test/p [2001:db8::1]/p'.length, bytes, links: 2,
+  });
+});
+
 test('only LinkedIn and Bluesky weight URLs, while Threads follows the supplied unit', () => {
   const text = '💡é https://x.test';
   assert.deepEqual(measureText(text, { network: 'threads', unit: 'bytes' }), {
