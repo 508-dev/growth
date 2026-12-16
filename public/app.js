@@ -819,7 +819,7 @@ function openAccountForm() {
     if (buffer) remoteId.removeAttribute('pattern');
     else remoteId.pattern = '[0-9]+';
     const suffix = id.validity.patternMismatch || !id.value ? '<ACCOUNT_ID>' : id.value.toUpperCase().replaceAll('-', '_');
-    guidance.textContent = 'Use a lowercase account ID beginning with a letter. Set the token on the server as GROWTH_' +
+    guidance.textContent = 'Use a lowercase account ID beginning with a letter. Set the token on the server as POSTBOX_' +
       provider.value.toUpperCase() + '_' + suffix + '. ' +
       (buffer ? 'Discover targets after saving.' : 'Metricool supports manual handoff only.');
   };
