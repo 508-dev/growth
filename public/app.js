@@ -3,7 +3,8 @@
 const get = (id) => document.getElementById(id);
 const overviewView = '@overview';
 const allBrandsView = '@all';
-const channels = {
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const channelGuidance = {
   instagram: ['Instagram', 'Include the caption and any image, carousel or video notes.'],
   threads: ['Threads', 'Write the post as plain text.'],
   facebook_page: ['Facebook Pages', 'Include the post copy, link and any media notes.'],
@@ -174,8 +175,56 @@ function badge(label, tone) {
   return node('span', label, 'badge' + (tone ? ' ' + tone : ''));
 }
 
+function destinationFor(draft) {
+  return brandFor(draft.brandId).channels.find(({ id }) => id === draft.channel);
+}
+
+function destinationLabel(destination, compact = false) {
+  const provider = { manual: 'Manual', buffer: 'Buffer', metricool: 'Metricool manual' }[destination.provider];
+  const network = state.networks.find(({ id }) => id === destination.network)?.name;
+  const context = compact
+    ? [destination.provider !== 'manual' && provider]
+    : [network !== destination.name && network, provider, destination.accountName,
+      destination.targetName !== destination.name && destination.targetName];
+  return [destination.name, ...context, destination.archived && 'Archived'].filter(Boolean).join(' · ');
+}
+
+function textUsage(text, destination) {
+  const { unit, limit } = destination || {};
+  let count;
+  if (unit === 'bytes') count = new TextEncoder().encode(text).length;
+  else if (unit === 'graphemes') count = Array.from(graphemeSegmenter.segment(text)).length;
+  else count = Array.from(text).length;
+  const over = limit != null && count > limit;
+  const label = unit || 'characters';
+  return {
+    over,
+    text: limit == null ? count + ' ' + label : count + ' / ' + limit + ' ' + label +
+      (over ? ' · ' + (count - limit) + ' over the limit' : ''),
+  };
+}
+
+function updateUsage(element, text, destination) {
+  const usage = textUsage(text, destination);
+  element.textContent = usage.text;
+  element.classList.toggle('over-limit', usage.over);
+}
+
+function liveUsage(form, input, destination) {
+  const output = node('output', '', 'copy-count subtle');
+  output.id = input.id + '-count';
+  output.htmlFor = input.id;
+  output.setAttribute('aria-live', 'off');
+  input.setAttribute('aria-describedby', [input.getAttribute('aria-describedby'), output.id].filter(Boolean).join(' '));
+  const update = () => updateUsage(output, input.value, destination());
+  input.addEventListener('input', update);
+  form.append(output);
+  update();
+  return update;
+}
+
 function draftTitle(draft) {
-  return state.ideas.find((idea) => idea.id === draft.ideaId)?.title || channels[draft.channel][0];
+  return state.ideas.find((idea) => idea.id === draft.ideaId)?.title || destinationFor(draft)?.name || draft.channel;
 }
 
 function renderAgenda(brands, drafts) {
@@ -204,7 +253,7 @@ function renderAgenda(brands, drafts) {
       for (const draft of slots) {
         const slot = button('', () => openDraft(draft.id), 'slot tone-' + brandTone(brand));
         slot.append(brandIdentity(brand), node('span', draftTitle(draft), 'slot-title'),
-          node('span', channels[draft.channel][0], 'slot-meta subtle'),
+          node('span', destinationLabel(destinationFor(draft), true), 'slot-meta subtle'),
           node('span', displayTime(draft.scheduledAt, brand.timezone, false), 'slot-meta subtle'),
           draft.due ? badge('Due', 'attention') : badge(statuses[draft.status], draft.status));
         day.append(slot);
@@ -274,6 +323,7 @@ function render() {
   const { name, role } = state.user;
   get('identity').textContent = name.trim().toLowerCase() === role ? name : name + ' · ' + role;
   get('new-idea').disabled = !state.brands.length;
+  get('manage-channels').hidden = state.user.role !== 'owner';
   get('idea-count').textContent = ideas.length;
   get('draft-count').textContent = drafts.length + ' total';
   renderAgenda(brands, drafts);
@@ -296,7 +346,7 @@ function render() {
     if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
     card.dataset.draftId = draft.id;
     const copy = node('span', null, 'card-copy');
-    copy.append(node('span', draftTitle(draft), 'card-title'), brandIdentity(brandFor(draft.brandId), channels[draft.channel][0]));
+    copy.append(node('span', draftTitle(draft), 'card-title'), brandIdentity(brandFor(draft.brandId), destinationLabel(destinationFor(draft))));
     card.append(copy, meta);
     return card;
   }));
@@ -363,6 +413,7 @@ async function write(path, payload, onSuccess) {
     }
     const bufferStatus = path.endsWith('/buffer') ? result.draft?.status : null;
     const bufferGuidance = {
+      approved: 'Buffer rejected this draft. It remains approved.',
       scheduled: 'Buffer rejected this draft. It remains scheduled for handoff.',
       uncertain: 'Buffer may have received this draft. Check Buffer and record the outcome before trying another handoff.',
     };
@@ -419,17 +470,29 @@ function openIdea(id) {
   if (idea.body) context.append(node('p', idea.body, 'prose'));
   if (idea.expiresAt) context.append(node('p', (idea.expired ? 'Expired ' : 'Expires ') + displayTime(idea.expiresAt, brandFor(idea.brandId).timezone), 'subtle'));
   if (idea.expired) return;
+  const destinations = brandFor(idea.brandId).channels.filter((destination) => !destination.archived);
+  if (!destinations.length) {
+    context.append(node('p', 'No active destinations for this brand.', 'empty'));
+    return;
+  }
   const { form, finish } = makeForm('Create draft', () => {
     write('/drafts', { ideaId: id, channel: channel.value, text: copy.value }, ({ draft }) => openDraft(draft.id));
   });
   const channel = field(form, 'draft-channel', 'Channel', node('select'));
-  options(channel, Object.entries(channels).map(([key, [label]]) => [key, label]));
-  const guidance = node('p', channels[channel.value][1], 'subtle');
+  options(channel, destinations.map((destination) => [destination.id, destinationLabel(destination)]));
+  const selected = () => destinations.find(({ id }) => id === channel.value);
+  const guidance = node('p', '', 'subtle');
   guidance.id = 'channel-guidance';
   form.append(guidance);
   const copy = textField(form, 'draft-text', 'Draft copy', 8000, { multiline: true });
   copy.setAttribute('aria-describedby', guidance.id);
-  channel.addEventListener('change', () => { guidance.textContent = channels[channel.value][1]; });
+  const updateCount = liveUsage(form, copy, selected);
+  const updateChannel = () => {
+    guidance.textContent = channelGuidance[selected().network]?.[1] || 'Include the copy and any notes for manual handoff.';
+    updateCount();
+  };
+  channel.addEventListener('change', updateChannel);
+  updateChannel();
   finish();
 }
 
@@ -443,9 +506,14 @@ function renderDraftContext(id) {
   }
   const brand = brandFor(draft.brandId);
   const meta = node('div', null, 'meta');
-  meta.append(brandIdentity(brand, channels[draft.channel][0]), badge(statuses[draft.status], draft.status));
+  meta.append(brandIdentity(brand, destinationLabel(destinationFor(draft))), badge(statuses[draft.status], draft.status));
   if (draft.expired || draft.due) meta.append(badge(draft.expired ? 'Expired' : 'Due', 'attention'));
-  target.append(meta, node('p', draft.text, 'prose'));
+  const destination = destinationFor(draft);
+  const count = node('p', '', 'copy-count subtle');
+  updateUsage(count, draft.text, destination);
+  const overLimit = textUsage(draft.text, destination).over;
+  target.append(meta, node('p', draft.text, 'prose'), count);
+  if (overLimit) target.append(node('p', 'Shorten the copy before approval or Buffer handoff.', 'subtle'));
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
   const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
   if (expiresAt) target.append(node('p', (draft.expired ? 'Idea expired ' : 'Idea expires ') + displayTime(expiresAt, brand.timezone), 'subtle'));
@@ -466,6 +534,7 @@ function renderDraftContext(id) {
     if (!name) continue;
     const control = button(name, () => showAction(draft, action, name));
     control.dataset.action = action;
+    control.disabled = overLimit && ['approve', 'buffer'].includes(action);
     actions.append(control);
   }
   target.append(actions);
@@ -499,6 +568,10 @@ function showAction(draft, action, name) {
       get('drawer-error').textContent = 'The draft changed. Keep a copy of your input, then reopen the action to use the latest revision.';
       return;
     }
+    if (['approve', 'buffer'].includes(action) && textUsage(latest.text, destinationFor(latest)).over) {
+      get('drawer-error').textContent = 'Shorten the copy before approval or Buffer handoff.';
+      return;
+    }
     const fields = payload();
     if (fields) write('/drafts/' + encodeURIComponent(draft.id) + '/' + action,
       { version: draft.version, ...fields }, () => openDraft(draft.id));
@@ -507,6 +580,7 @@ function showAction(draft, action, name) {
   let payload = () => ({});
   if (action === 'edit') {
     const text = textField(form, 'edit-text', 'Draft copy', 8000, { multiline: true, value: draft.text });
+    liveUsage(form, text, () => destinationFor(draft));
     payload = () => ({ text: text.value });
   } else if (action === 'request_changes') {
     const note = textField(form, 'review-note', 'Review note', 500, { multiline: true });
@@ -560,6 +634,227 @@ function showAction(draft, action, name) {
   finish();
 }
 
+function providerName(provider) {
+  return provider === 'buffer' ? 'Buffer' : 'Metricool';
+}
+
+function accountCapacity(account) {
+  const count = account.count + (account.count === 1 ? ' active destination' : ' active destinations');
+  return account.provider === 'buffer' && account.plan === 'free' ? account.count + ' / 3 active destinations · Buffer Free' : count;
+}
+
+function manageChannels(message = '') {
+  showPanel('channels', null, 'Channels');
+  const context = get('drawer-object');
+  const actions = node('div', null, 'actions');
+  const addDestination = button('Add destination', openDestinationForm, 'primary');
+  addDestination.id = 'add-destination';
+  addDestination.disabled = !state.brands.length;
+  const addAccount = button('Add provider account', openAccountForm);
+  addAccount.id = 'add-account';
+  actions.append(addDestination, addAccount);
+  context.append(actions);
+  if (message) {
+    const feedback = node('p', message, 'notice');
+    feedback.setAttribute('role', 'status');
+    context.append(feedback);
+  }
+
+  const destinations = node('section', null, 'catalog-section');
+  destinations.append(node('h3', 'Brand destinations'));
+  for (const brand of state.brands) {
+    const group = node('div', null, 'catalog-group');
+    const title = node('h4');
+    title.append(brandIdentity(brand));
+    group.append(title);
+    if (!brand.channels.length) group.append(node('p', 'No destinations yet.', 'subtle'));
+    for (const destination of brand.channels) {
+      const row = node('div', null, 'catalog-row');
+      const detail = node('div');
+      const network = state.networks.find(({ id }) => id === destination.network);
+      detail.append(node('strong', destinationLabel(destination)),
+        node('p', [network?.name, destination.limit != null && destination.limit + ' ' + destination.unit,
+          destination.provider === 'buffer' && !destination.archived && !destination.canBuffer && 'Buffer unavailable']
+          .filter(Boolean).join(' · '), 'subtle'));
+      row.append(detail);
+      if (!destination.archived && !Object.hasOwn(channelGuidance, destination.id)) {
+        const archive = button('Archive', () => confirmCatalogArchive('/channels', destination.id, destination.name));
+        archive.dataset.archiveChannel = destination.id;
+        archive.setAttribute('aria-label', 'Archive destination ' + destination.name);
+        row.append(archive);
+      }
+      group.append(row);
+    }
+    destinations.append(group);
+  }
+
+  const accounts = node('section', null, 'catalog-section');
+  accounts.append(node('h3', 'Provider accounts'));
+  if (!state.accounts.length) accounts.append(node('p', 'Add an account to discover Buffer channels or label manual Metricool destinations.', 'subtle'));
+  for (const account of state.accounts) {
+    const row = node('article', null, 'account-card');
+    const title = node('div', null, 'meta');
+    title.append(node('strong', account.name), badge(providerName(account.provider)),
+      account.archived ? badge('Archived') : badge(account.ready ? 'Ready' : 'Needs server token', account.ready ? 'approved' : 'attention'));
+    const env = node('p', 'Server token ', 'subtle');
+    env.append(node('code', account.env));
+    row.append(title, node('p', accountCapacity(account), 'subtle'), env);
+    if (account.provider === 'metricool') row.append(node('p', 'Metricool is for manual handoff. Discovery lists brands only.', 'subtle'));
+    if (account.targets.length) {
+      const details = node('details');
+      const list = node('ul', null, 'subtle');
+      for (const target of account.targets) {
+        const network = state.networks.find(({ id }) => id === target.network);
+        list.append(node('li', target.name + (network ? ' · ' + network.name : '')));
+      }
+      details.append(node('summary', account.targets.length + (account.targets.length === 1 ? ' discovered target' : ' discovered targets')), list);
+      row.append(details);
+    }
+    if (!account.archived) {
+      const controls = node('div', null, 'actions');
+      const discover = button('Discover targets', () => {
+        write('/accounts/' + encodeURIComponent(account.id) + '/discover', {}, ({ targets }) =>
+          manageChannels(targets.length ? 'Discovered ' + targets.length + (targets.length === 1 ? ' target for ' : ' targets for ') + account.name + '.' : 'No compatible targets found for ' + account.name + '.'));
+      });
+      discover.dataset.discoverAccount = account.id;
+      discover.disabled = !account.ready;
+      const archive = button('Archive', () => confirmCatalogArchive('/accounts', account.id, account.name));
+      archive.dataset.archiveAccount = account.id;
+      archive.setAttribute('aria-label', 'Archive account ' + account.name);
+      archive.disabled = account.count > 0;
+      controls.append(discover, archive);
+      row.append(controls);
+      if (archive.disabled) row.append(node('p', 'Archive this account’s destinations first.', 'subtle'));
+    }
+    accounts.append(row);
+  }
+  context.append(accounts, destinations);
+}
+
+function catalogForm(title, submitLabel, submit) {
+  showPanel('channels', null, title);
+  get('drawer-object').append(button('← Channels', () => manageChannels(), 'catalog-back'));
+  return makeForm(submitLabel, submit);
+}
+
+function confirmCatalogArchive(path, id, name) {
+  const { form, finish } = catalogForm('Archive ' + name, 'Archive', () => {
+    write(path + '/' + encodeURIComponent(id) + '/archive', {}, () => manageChannels(name + ' archived.'));
+  });
+  form.append(node('p', path === '/channels'
+    ? 'Existing drafts keep this destination in their history. It will be unavailable for new drafts and Buffer sends.'
+    : 'This account will be unavailable for discovery and new destinations.', 'subtle'));
+  finish();
+}
+
+function openAccountForm() {
+  const { form, finish } = catalogForm('Add provider account', 'Save account', () => {
+    const payload = { id: id.value, name: name.value.trim(), provider: provider.value, remoteId: remoteId.value.trim() };
+    if (provider.value === 'buffer') payload.plan = plan.value;
+    write('/accounts', payload, ({ account }) => manageChannels(account.name + ' added. Set ' + account.env + ' on the server if needed, then discover targets.'));
+  });
+  const provider = field(form, 'account-provider', 'Provider', node('select'));
+  options(provider, [['buffer', 'Buffer'], ['metricool', 'Metricool · manual handoff']]);
+  const id = textField(form, 'account-id', 'Account ID', 32);
+  id.pattern = '[a-z](?:[a-z0-9]|-){0,31}';
+  id.spellcheck = false;
+  id.setAttribute('aria-describedby', 'account-env-guide');
+  const name = textField(form, 'account-name', 'Account name', 80);
+  const plan = field(form, 'account-plan', 'Buffer plan', node('select'));
+  options(plan, [['free', 'Free · 3 active destinations'], ['paid', 'Paid']]);
+  const remoteId = field(form, 'account-remote-id', 'Buffer organization ID', node('input'));
+  remoteId.required = true;
+  const guidance = node('p', '', 'subtle');
+  guidance.id = 'account-env-guide';
+  form.append(guidance);
+  const update = () => {
+    const buffer = provider.value === 'buffer';
+    plan.hidden = plan.labels[0].hidden = !buffer;
+    plan.disabled = !buffer;
+    remoteId.labels[0].textContent = buffer ? 'Buffer organization ID' : 'Metricool user ID';
+    remoteId.inputMode = buffer ? 'text' : 'numeric';
+    remoteId.maxLength = buffer ? 128 : 32;
+    if (buffer) remoteId.removeAttribute('pattern');
+    else remoteId.pattern = '[0-9]+';
+    const suffix = id.validity.patternMismatch || !id.value ? '<ACCOUNT_ID>' : id.value.toUpperCase().replaceAll('-', '_');
+    guidance.textContent = 'Use a lowercase account ID beginning with a letter. Set the token on the server as GROWTH_' +
+      provider.value.toUpperCase() + '_' + suffix + '. ' +
+      (buffer ? 'Discover targets after saving.' : 'Metricool supports manual handoff only.');
+  };
+  provider.addEventListener('change', update);
+  id.addEventListener('input', update);
+  update();
+  finish();
+}
+
+function openDestinationForm() {
+  const { form, finish } = catalogForm('Add destination', 'Save destination', () => {
+    const account = selectedAccount();
+    const nameValue = name.value.trim();
+    if (/^(x|twitter)$/i.test(nameValue)) {
+      get('drawer-error').textContent = 'Choose a destination name other than X or Twitter.';
+      return;
+    }
+    if (account?.provider === 'buffer' && !canMapBuffer(account)) {
+      get('drawer-error').textContent = 'Choose a discovered Buffer target on an account with available capacity.';
+      return;
+    }
+    const payload = { brandId: brand.value, name: nameValue, network: network.value };
+    if (account) payload.accountId = account.id;
+    if (target.value) payload.targetId = target.value;
+    if (limit.value) payload.limit = limit.valueAsNumber;
+    write('/channels', payload, ({ channel }) => manageChannels(channel.name + ' added.'));
+  });
+  const brand = field(form, 'destination-brand', 'Brand', node('select'));
+  const selectedBrand = state.brands.find((item) => inView(item, get('brand-filter').value));
+  options(brand, state.brands.map(({ id, name }) => [id, name]), selectedBrand?.id);
+  const name = textField(form, 'destination-name', 'Destination name', 80);
+  const network = field(form, 'destination-network', 'Network', node('select'));
+  options(network, state.networks.filter(({ id }) => !['x', 'twitter'].includes(id)).map(({ id, name }) => [id, name]));
+  const account = field(form, 'destination-account', 'Provider account', node('select'));
+  const target = field(form, 'destination-target', 'Discovered target', node('select'));
+  const limit = field(form, 'destination-limit', 'Limit override (optional)', node('input'));
+  limit.type = 'number';
+  limit.min = '1';
+  limit.step = '1';
+  const guidance = node('p', '', 'subtle');
+  guidance.setAttribute('role', 'status');
+  form.append(guidance);
+  const active = state.accounts.filter((item) => !item.archived);
+  const selectedAccount = () => active.find(({ id }) => id === account.value);
+  const canMapBuffer = (item) => target.value && (item.plan !== 'free' || item.count < 3);
+  const updateTargets = () => {
+    const item = selectedAccount();
+    const isBuffer = item?.provider === 'buffer';
+    const matches = item?.targets.filter((entry) => isBuffer ? entry.network === network.value : entry.network === null) || [];
+    options(target, [['', isBuffer ? 'Choose a target' : 'No Metricool brand'], ...matches.map(({ id, name }) => [id, name])], target.value);
+    target.labels[0].hidden = target.hidden = !item;
+    target.disabled = !item;
+    target.required = isBuffer;
+    target.labels[0].textContent = isBuffer ? 'Discovered target' : 'Discovered Metricool brand (optional)';
+    const selectedNetwork = state.networks.find(({ id }) => id === network.value);
+    guidance.textContent = [
+      selectedNetwork.limit == null ? 'No network limit.' : 'Network limit is ' + selectedNetwork.limit + ' ' + selectedNetwork.unit + '.',
+      item && accountCapacity(item) + '.',
+      item?.provider === 'metricool' && 'Manual handoff only.',
+      isBuffer && !matches.length && 'Discover matching targets from Channels before mapping this account.',
+      isBuffer && item.plan === 'free' && item.count >= 3 && 'Archive a destination to free a slot.',
+    ].filter(Boolean).join(' ');
+  };
+  const updateAccounts = () => {
+    const selectedNetwork = state.networks.find(({ id }) => id === network.value);
+    const eligible = active.filter((item) => item.provider === 'metricool' || selectedNetwork.buffer);
+    options(account, [['', 'Manual · no account'], ...eligible.map((item) =>
+      [item.id, item.name + ' · ' + providerName(item.provider)])], account.value);
+    limit.max = String(Math.min(selectedNetwork.limit ?? 8000, 8000));
+    updateTargets();
+  };
+  network.addEventListener('change', updateAccounts);
+  account.addEventListener('change', updateTargets);
+  updateAccounts();
+  finish();
+}
+
 get('signin-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   if (reading) return;
@@ -602,6 +897,7 @@ get('sign-out').addEventListener('click', () => {
   get('token').focus();
 });
 
+get('manage-channels').addEventListener('click', () => manageChannels());
 get('brand-filter').addEventListener('change', render);
 get('view-all-brands').addEventListener('click', () => {
   const filter = get('brand-filter');

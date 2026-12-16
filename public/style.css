@@ -145,3 +145,23 @@ dialog::backdrop { background: #28201970; }
   #queue .card { grid-template-columns: minmax(0, 1fr); }
   #queue .card .meta { justify-content: flex-start; }
 }
+
+.copy-count { margin: 0; font-variant-numeric: tabular-nums; }
+.copy-count.over-limit { color: #a02c18; font-weight: 700; }
+.catalog-section { display: grid; gap: .65rem; }
+.catalog-section h3 { margin: .45rem 0 0; font: 1.35rem Georgia, serif; }
+.catalog-group, .account-card {
+  display: grid; gap: .45rem; padding: .7rem;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--paper);
+}
+.catalog-group h4 { margin: 0; }
+.catalog-group h4 .brand-identity { color: var(--ink); font-weight: 750; }
+.catalog-row {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: .6rem; padding-top: .45rem; border-top: 1px solid var(--line);
+}
+.catalog-row strong { font-weight: 650; }
+.catalog-row button, .account-card .actions button { font-size: .8rem; }
+.account-card ul { margin: .25rem 0; padding-left: 1.2rem; }
+.account-card code { overflow-wrap: anywhere; }
+.catalog-back { justify-self: start; }
