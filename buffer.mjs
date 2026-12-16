@@ -6,7 +6,7 @@ export const networks = [
   { id: 'facebook_group', name: 'Facebook Groups', limit: 5000, unit: 'characters', buffer: false },
   { id: 'reddit', name: 'Reddit', limit: null, unit: 'characters', buffer: false },
   { id: 'email', name: 'Email', limit: null, unit: 'characters', buffer: false },
-  { id: 'bluesky', name: 'Bluesky', limit: 300, unit: 'graphemes', buffer: true },
+  { id: 'bluesky', name: 'Bluesky', limit: 300, unit: 'graphemes', buffer: true, maxBytes: 3000 },
   { id: 'custom', name: 'Custom', limit: null, unit: 'characters', buffer: false },
 ];
 
@@ -65,7 +65,7 @@ export async function discoverTargets({ provider, token, remoteId, fetchImpl = g
           ? 'facebook_page'
           : channel.service;
         if (channel.service === 'facebook_page' || !supportsBuffer(network)) return [];
-        return [target(channel.id, channel.displayName || channel.name, network, token)];
+        return [target(channel.id, channel.displayName?.trim() || channel.name?.trim(), network, token)];
       });
     }
     if (provider === 'metricool' && /^\d+$/.test(String(remoteId))) {
@@ -81,7 +81,7 @@ export async function discoverTargets({ provider, token, remoteId, fetchImpl = g
         if (!(typeof id === 'string' || Number.isSafeInteger(id)) || !/^\d+$/.test(String(id))) {
           throw discoveryError();
         }
-        return target(String(id), brand.label || brand.name || `Brand ${id}`, null, token);
+        return target(String(id), brand.label?.trim() || brand.name?.trim() || `Brand ${id}`, null, token);
       });
     }
     throw discoveryError();
@@ -134,6 +134,9 @@ export async function sendBufferDraft({ token, channelId, text, network, fetchIm
   }
   if (countText(text, destination.unit) > destination.limit) {
     return { status: 'rejected', message: 'Draft text exceeds the network limit.' };
+  }
+  if (destination.maxBytes !== undefined && countText(text, 'bytes') > destination.maxBytes) {
+    return { status: 'rejected', message: 'Draft text exceeds the network byte limit.' };
   }
 
   async function request(signal) {

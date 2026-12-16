@@ -153,7 +153,7 @@ test('rejects over-limit Buffer text before fetching and permits the exact limit
     ['threads', 'é'.repeat(250)],
     ['linkedin', '💡'.repeat(3000)],
     ['facebook_page', 'a'.repeat(5000)],
-    ['bluesky', '👩‍💻'.repeat(300)],
+    ['bluesky', '👩‍💻' + 'a'.repeat(299)],
   ]) {
     const fetchImpl = async () => Response.json(success);
     const atLimit = await sendBufferDraft({ ...input, network, text, fetchImpl });
@@ -163,6 +163,23 @@ test('rejects over-limit Buffer text before fetching and permits the exact limit
     });
     assert.equal(overLimit.status, 'rejected');
   }
+});
+
+test('Bluesky accepts exactly 3000 UTF-8 bytes and rejects 3001 bytes below the grapheme cap', async () => {
+  const text = '👩‍💻'.repeat(272) + 'é'.repeat(4);
+  assert.equal(networks.find(network => network.id === 'bluesky').maxBytes, 3000);
+  assert.equal(countText(text, 'bytes'), 3000);
+  assert.ok(countText(text + 'a', 'graphemes') < 300);
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return Response.json(success);
+  };
+  assert.equal((await sendBufferDraft({ ...input, network: 'bluesky', text, fetchImpl })).status, 'success');
+  assert.deepEqual(await sendBufferDraft({ ...input, network: 'bluesky', text: text + 'a', fetchImpl }), {
+    status: 'rejected', message: 'Draft text exceeds the network byte limit.',
+  });
+  assert.equal(calls, 1);
 });
 
 test('discovers connected, unlocked, supported Buffer channels only', async () => {
@@ -180,8 +197,8 @@ test('discovers connected, unlocked, supported Buffer channels only', async () =
       assert.match(query, /channels\(input: \$input\)/);
       assert.deepEqual(variables, { input: { organizationId: 'org-fixture', filter: { isLocked: false } } });
       return Response.json({ data: { channels: [
-        channel('pond', 'facebook', { type: 'page', displayName: 'Moonlit Pond' }),
-        channel('garden', 'threads'),
+        channel('pond', 'facebook', { type: 'page', displayName: ' Moonlit Pond ' }),
+        channel('garden', 'threads', { displayName: ' \t ', name: ' garden ' }),
         channel('forest', 'bluesky'),
         channel('studio', 'linkedin'),
         channel('group', 'facebook', { type: 'group' }),
@@ -210,12 +227,17 @@ test('discovers Metricool brands via a read-only request and normalizes IDs', as
       assert.equal(request.redirect, 'error');
       assert.deepEqual(request.headers, { 'X-Mc-Auth': input.token });
       assert.equal(request.body, undefined);
-      return Response.json([{ blogId: 42, label: 'Paper Garden' }, { id: '43', label: 'Lantern Trail' }]);
+      return Response.json([
+        { blogId: 42, label: ' Paper Garden ' },
+        { id: '43', label: ' \t ', name: ' Lantern Trail ' },
+        { id: '44', label: '  ', name: '  ' },
+      ]);
     },
   });
   assert.deepEqual(targets, [
     { id: '42', name: 'Paper Garden', network: null },
     { id: '43', name: 'Lantern Trail', network: null },
+    { id: '44', name: 'Brand 44', network: null },
   ]);
 });
 
