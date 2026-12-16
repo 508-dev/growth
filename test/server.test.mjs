@@ -19,7 +19,7 @@ const config = {
   })),
 };
 
-async function fixture(t, sendBuffer, discover) {
+async function fixture(t, sendBuffer, discover, appOptions = {}) {
   const path = await mkdtemp(join(tmpdir(), 'editorial-http-'));
   const dbPath = join(path, 'test.sqlite');
   let at = '2026-03-08T07:30:00.000Z';
@@ -28,12 +28,12 @@ async function fixture(t, sendBuffer, discover) {
   async function stop() {
     if (!app) return;
     await new Promise((resolve, reject) => app.server.close(error => error ? reject(error) : resolve()));
-    app.close();
+    await app.close();
     app = undefined;
   }
 
   async function start() {
-    app = createApp({ dbPath, config, clock: () => new Date(at), sendBuffer, discover });
+    app = await createApp({ dbPath, config, clock: () => new Date(at), sendBuffer, discover, ...appOptions });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
     base = `http://127.0.0.1:${app.server.address().port}`;
@@ -75,6 +75,42 @@ async function fixture(t, sendBuffer, discover) {
   }
   return { api, idea, draft, act, approved, scheduled, setTime: value => { at = value; }, start, stop, dbPath };
 }
+
+test('keeps the API locked until setup and reads new owner and brand settings immediately', async t => {
+  const pending = { instanceId: 'fictional-pending', brands: [], users: [] };
+  const admin = {
+    claimed: () => pending.users.length > 0,
+    setup({ code, id, name, timezone }, HttpError) {
+      if (code !== 'fixture-code') throw new HttpError(403, 'invalid_code', 'Invalid setup code.');
+      pending.brands.push({ id, name, timezone });
+      pending.users.push(config.users[0]);
+      return { token: 'owner' };
+    },
+    saveBrand({ id, name, timezone }) {
+      const brand = { id, name, timezone };
+      pending.brands.push(brand);
+      return { brand };
+    },
+  };
+  const { api } = await fixture(t, undefined, undefined, { config: pending, admin });
+  assert.deepEqual(await api('health', { role: 'anonymous' }), { ok: true });
+  assert.deepEqual(await api('setup/status', { role: 'anonymous' }), { required: true });
+  await api('state', { status: 403 });
+  const body = { code: 'fixture-code', id: 'garden', name: 'Fictional Garden', timezone: 'UTC' };
+  await api('setup', { role: 'anonymous', body: { ...body, code: 'wrong' }, status: 403 });
+  assert.deepEqual(await api('setup', { role: 'anonymous', body }), { token: 'owner' });
+  await api('setup', { role: 'anonymous', body, status: 409 });
+  assert.deepEqual(await api('setup/status', { role: 'anonymous' }), { required: false });
+  await api('state', { role: 'anonymous', status: 401 });
+  const brand = { id: 'studio', name: 'Fictional Studio', timezone: 'Asia/Tokyo' };
+  assert.deepEqual(await api('brands', { body: brand }), { brand });
+  const state = await api('state');
+  assert.equal(state.settingsEnabled, true);
+  assert.deepEqual(state.brands.map(({ id, timezone }) => ({ id, timezone })), [
+    { id: 'garden', timezone: 'UTC' }, { id: 'studio', timezone: 'Asia/Tokyo' },
+  ]);
+  await api('federation', { role: 'anonymous', status: 401 });
+});
 
 test('scopes IDs, actions, summaries, activity, and automation', async t => {
   const { api, idea, draft, act } = await fixture(t);
@@ -192,7 +228,7 @@ test('omits Buffer capability without a token and reserves delivery before provi
     } finally {
       observer.close();
     }
-    const recovered = createApp({ dbPath: recoveredPath, config });
+    const recovered = await createApp({ dbPath: recoveredPath, config });
     try {
       const reader = new DatabaseSync(recoveredPath);
       try {
@@ -203,7 +239,7 @@ test('omits Buffer capability without a token and reserves delivery before provi
         reader.close();
       }
     } finally {
-      recovered.close();
+      await recovered.close();
     }
   } finally {
     deliver.resolve({ status: 'uncertain', message: 'Check Buffer before retrying.' });
