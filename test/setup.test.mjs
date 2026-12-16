@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,13 +7,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { newInstance, provision, validate, demoBrands } from '../config.mjs';
 import { createApp } from '../server.mjs';
+import { seedDemo } from '../demo.mjs';
 
 test('the demo and a scoped collaborator survive a database reopen', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'growth-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, 'data');
   const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
-    env: { GROWTH_DATA: data }, stdio: 'pipe',
+    env: { POSTBOX_DATA: data }, stdio: 'pipe',
   });
   assert.throws(() => run('init', 'press', 'Small Press', 'Unknown/Zone'), /Invalid brand timezone/);
   run('init', '--demo');
@@ -23,7 +24,9 @@ test('the demo and a scoped collaborator survive a database reopen', async t => 
   const config = JSON.parse(read('config.json'));
   assert.equal(statSync(join(data, 'owner.key')).mode & 0o077, 0);
   assert.ok(!read('config.json').includes(read('owner.key')));
-  const app = createApp({ dbPath: join(data, 'growth.sqlite'), config });
+  assert.ok(statSync(join(data, 'postbox.sqlite')).isFile());
+  assert.throws(() => statSync(join(data, 'growth.sqlite')), { code: 'ENOENT' });
+  const app = createApp({ dbPath: join(data, 'postbox.sqlite'), config });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
   t.after(async () => {
@@ -62,9 +65,8 @@ test('reject missing or ambiguous user scopes, brands and provider mappings', ()
 });
 
 test('a second server cannot recover pending work while the first is running', async t => {
-  const { spawn } = await import('node:child_process');
-  const dir = mkdtempSync(join(tmpdir(), 'growth-lock-'));
-  const env = { GROWTH_DATA: join(dir, 'data'), PORT: '0' };
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-lock-'));
+  const env = { POSTBOX_DATA: join(dir, 'data'), PORT: '0' };
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   execFileSync(process.execPath, ['cli.mjs', 'init', 'press', 'Small Press', 'UTC'], { env, stdio: 'pipe' });
   const child = spawn(process.execPath, ['cli.mjs', 'serve'], { env });
@@ -88,11 +90,11 @@ test('a second server cannot recover pending work while the first is running', a
 });
 
 test('a failed add preserves existing files and can be retried', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'growth-add-'));
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-add-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, 'data');
   const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
-    env: { GROWTH_DATA: data }, stdio: 'pipe',
+    env: { POSTBOX_DATA: data }, stdio: 'pipe',
   });
   run('init', 'press', 'Small Press', 'UTC');
   const config = join(data, 'config.json');
@@ -124,7 +126,7 @@ test('a failed add preserves existing files and can be retried', t => {
 });
 
 test('failed init rolls back its files and permits a retry', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'growth-init-'));
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-init-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, 'data');
   const failure = join(dir, 'fail-rename.cjs');
@@ -133,7 +135,7 @@ test('failed init rolls back its files and permits a retry', t => {
     require('node:module').syncBuiltinESMExports();
   `);
   const init = ['cli.mjs', 'init', 'press', 'Small Press', 'UTC'];
-  const options = { env: { GROWTH_DATA: data }, stdio: 'pipe' };
+  const options = { env: { POSTBOX_DATA: data }, stdio: 'pipe' };
 
   assert.throws(() => execFileSync(process.execPath, ['--require', failure, ...init], options),
     /Simulated config rename failure/);
@@ -141,4 +143,56 @@ test('failed init rolls back its files and permits a retry', t => {
   execFileSync(process.execPath, init, options);
   assert.equal(statSync(join(data, 'owner.key')).mode & 0o077, 0);
   assert.throws(() => statSync(join(data, 'config.json.new')), { code: 'ENOENT' });
+});
+
+test('uses POSTBOX_DATA first and reopens a seeded legacy database via GROWTH_DATA', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fresh = join(dir, 'fresh');
+  const legacy = join(dir, 'legacy');
+  const env = { POSTBOX_DATA: fresh, GROWTH_DATA: legacy, PORT: '0' };
+  const run = (env, ...args) => execFileSync(process.execPath, ['cli.mjs', ...args], { env, stdio: 'pipe', timeout: 30_000 });
+
+  run(env, 'init', '--demo');
+  assert.ok(statSync(join(fresh, 'postbox.sqlite')).isFile());
+  assert.throws(() => statSync(legacy), { code: 'ENOENT' });
+
+  // Prepare an upgraded installation with data already at its original path.
+  run({ GROWTH_DATA: legacy }, 'init', 'tide', 'Tide Atlas', 'UTC');
+  const config = JSON.parse(readFileSync(join(legacy, 'config.json'), 'utf8'));
+  const token = readFileSync(join(legacy, 'owner.key'), 'utf8').trim();
+  config.brands = demoBrands;
+  writeFileSync(join(legacy, 'config.json'), JSON.stringify(config));
+  await seedDemo({ dbPath: join(legacy, 'growth.sqlite'), config, token });
+
+  const child = spawn(process.execPath, ['cli.mjs', 'serve'], { env: { GROWTH_DATA: legacy, PORT: '0' } });
+  try {
+    const startup = AbortSignal.timeout(30_000);
+    const [output] = await Promise.race([
+      once(child.stdout, 'data', { signal: startup }),
+      once(child, 'exit', { signal: startup }).then(([code]) => {
+        throw new Error('Server stopped before listening, exit code ' + code);
+      }),
+    ]);
+    const address = /Postbox is listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output.toString())?.[1];
+    assert.ok(address);
+    const response = await fetch(address + '/api/v1/state', { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(response.status, 200);
+    const state = await response.json();
+    assert.equal(state.instanceId, config.instanceId);
+    assert.ok(state.drafts.length > 0);
+    assert.throws(() => statSync(join(legacy, 'postbox.sqlite')), { code: 'ENOENT' });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill();
+      await exit;
+    }
+  }
+
+  const conflicting = join(legacy, 'postbox.sqlite');
+  writeFileSync(conflicting, 'fixture', { flag: 'wx' });
+  assert.throws(() => run({ POSTBOX_DATA: legacy }, 'serve'), /Both growth\.sqlite and postbox\.sqlite exist/);
+  assert.ok(statSync(join(legacy, 'growth.sqlite')).isFile());
+  assert.equal(readFileSync(conflicting, 'utf8'), 'fixture');
 });

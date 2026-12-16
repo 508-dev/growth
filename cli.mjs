@@ -1,13 +1,14 @@
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
 import { demoBrands, newInstance, provision, validate } from './config.mjs';
 
 process.umask(0o077);
-const dir = process.env.GROWTH_DATA || 'data';
+const dir = process.env.POSTBOX_DATA || process.env.GROWTH_DATA || 'data';
 const file = join(dir, 'config.json');
-const dbPath = join(dir, 'growth.sqlite');
+const postboxDb = join(dir, 'postbox.sqlite');
+const legacyDb = join(dir, 'growth.sqlite');
 const [command, ...args] = process.argv.slice(2);
 
 function readConfig() {
@@ -64,7 +65,7 @@ async function run() {
       try { rmdirSync(dir); } catch { /* Preserve the original error. */ }
       throw error;
     }
-    if (demo) await seedDemo({ dbPath, config, token });
+    if (demo) await seedDemo({ dbPath: postboxDb, config, token });
   } else if (command === 'add' && args.length === 3) {
     const [name, role, ids] = args;
     const config = readConfig();
@@ -82,12 +83,22 @@ async function run() {
       lock.exec('BEGIN EXCLUSIVE');
     } catch {
       lock.close();
-      throw new Error('Cannot lock data directory. Is another Growth process running?');
+      throw new Error('Cannot lock data directory. Is another Postbox process running?');
     }
-    const app = createApp({ dbPath, config });
+    let app;
+    try {
+      const legacyExists = lstatSync(legacyDb, { throwIfNoEntry: false });
+      if (legacyExists && lstatSync(postboxDb, { throwIfNoEntry: false })) {
+        throw new Error('Both growth.sqlite and postbox.sqlite exist in the data directory. Use a directory containing only the intended database.');
+      }
+      app = createApp({ dbPath: legacyExists ? legacyDb : postboxDb, config });
+    } catch (error) {
+      lock.close();
+      throw error;
+    }
     app.server.listen(port, '127.0.0.1');
     await once(app.server, 'listening');
-    console.log('Growth is listening at http://127.0.0.1:%d', app.server.address().port);
+    console.log('Postbox is listening at http://127.0.0.1:%d', app.server.address().port);
     const stop = () => app.server.close(() => {
       app.close();
       lock.close();
