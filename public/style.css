@@ -23,7 +23,8 @@ button, input, textarea, select {
 }
 button { font-weight: 650; }
 button:hover { border-color: var(--accent); }
-button:disabled { opacity: .6; cursor: wait; }
+button:disabled { opacity: .6; cursor: not-allowed; }
+.is-saving button:disabled { cursor: wait; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 button.primary { background: var(--accent); color: white; border-color: var(--accent); }
 button.primary:hover { background: #8e2b19; }

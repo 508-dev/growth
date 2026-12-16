@@ -3,6 +3,7 @@
 const get = (id) => document.getElementById(id);
 const overviewView = '@overview';
 const allBrandsView = '@all';
+const utf8 = new TextEncoder();
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const channelGuidance = {
   instagram: ['Instagram', 'Include the caption and any image, carousel or video notes.'],
@@ -190,18 +191,19 @@ function destinationLabel(destination, compact = false) {
 }
 
 function textUsage(text, destination) {
-  const { unit, limit } = destination || {};
+  const { unit, limit, maxBytes } = destination || {};
+  const bytes = unit === 'bytes' || maxBytes != null ? utf8.encode(text).length : null;
   let count;
-  if (unit === 'bytes') count = new TextEncoder().encode(text).length;
+  if (unit === 'bytes') count = bytes;
   else if (unit === 'graphemes') count = Array.from(graphemeSegmenter.segment(text)).length;
   else count = Array.from(text).length;
   const over = limit != null && count > limit;
-  const label = unit || 'characters';
-  return {
-    over,
-    text: limit == null ? count + ' ' + label : count + ' / ' + limit + ' ' + label +
-      (over ? ' · ' + (count - limit) + ' over the limit' : ''),
-  };
+  const overBytes = maxBytes != null && bytes > maxBytes;
+  const counts = [limit == null ? count + ' ' + (unit || 'characters') : count + ' / ' + limit + ' ' + unit];
+  if (maxBytes != null) counts.push(bytes + ' / ' + maxBytes + ' UTF-8 bytes');
+  if (over) counts.push((count - limit) + ' ' + unit + ' over the limit');
+  if (overBytes) counts.push((bytes - maxBytes) + ' bytes over the limit');
+  return { over: over || overBytes, text: counts.join(' · ') };
 }
 
 function updateUsage(element, text, destination) {
@@ -354,13 +356,21 @@ function render() {
   if (!drafts.length) get('queue').append(node('p', 'No drafts in this view.', 'empty'));
 }
 
+function drawerError(message) {
+  const error = get('drawer-error');
+  error.textContent = message;
+  if (message) error.scrollIntoView({ block: 'nearest' });
+}
+
 function showPanel(type, id, title) {
   panel = { type, id };
   get('drawer-title').textContent = title;
-  get('drawer-error').textContent = '';
+  drawerError('');
   get('drawer-object').replaceChildren();
   get('drawer-form').replaceChildren();
-  if (!get('drawer').open) get('drawer').showModal();
+  const drawer = get('drawer');
+  if (!drawer.open) drawer.showModal();
+  drawer.scrollTop = 0;
 }
 
 function field(form, id, label, element) {
@@ -395,15 +405,16 @@ async function write(path, payload, onSuccess) {
   writing = true;
   sessionVersion++;
   const dialog = get('drawer');
+  dialog.classList.add('is-saving');
   const controls = [...dialog.querySelectorAll('button')].filter((control) => !control.disabled);
   for (const control of controls) control.disabled = true;
-  get('drawer-error').textContent = '';
+  drawerError('');
   try {
     let result;
     try {
       result = await api(path, payload);
     } catch (error) {
-      get('drawer-error').textContent = error.message || 'Could not save.';
+      drawerError(error.message || 'Could not save.');
       try {
         await refresh();
       } catch {
@@ -423,13 +434,13 @@ async function write(path, payload, onSuccess) {
       await refresh(false);
       onSuccess(result);
       notice('');
-      if (bufferMessage) get('drawer-error').textContent = bufferMessage;
+      if (bufferMessage) drawerError(bufferMessage);
     } catch {
       if (bufferMessage) {
         state.drafts = state.drafts.map((draft) => draft.id === result.draft.id ? result.draft : draft);
         render();
         onSuccess(result);
-        get('drawer-error').textContent = bufferMessage;
+        drawerError(bufferMessage);
         notice('Refresh to load the latest workspace.');
       } else {
         dialog.close();
@@ -438,6 +449,7 @@ async function write(path, payload, onSuccess) {
     }
   } finally {
     writing = false;
+    dialog.classList.remove('is-saving');
     for (const control of controls) control.disabled = false;
   }
 }
@@ -488,7 +500,9 @@ function openIdea(id) {
   copy.setAttribute('aria-describedby', guidance.id);
   const updateCount = liveUsage(form, copy, selected);
   const updateChannel = () => {
-    guidance.textContent = channelGuidance[selected().network]?.[1] || 'Include the copy and any notes for manual handoff.';
+    const { network } = selected();
+    guidance.textContent = network === 'bluesky' ? 'Write the Bluesky post as plain text.' :
+      channelGuidance[network]?.[1] || 'Include the copy and any notes for manual handoff.';
     updateCount();
   };
   channel.addEventListener('change', updateChannel);
@@ -526,7 +540,7 @@ function renderDraftContext(id) {
       await navigator.clipboard.writeText(draft.text);
       control.textContent = 'Copied';
     } catch {
-      get('drawer-error').textContent = 'Clipboard unavailable. Select and copy the draft text.';
+      drawerError('Clipboard unavailable. Select and copy the draft text.');
     }
   }));
   for (const action of draft.allowedActions) {
@@ -557,19 +571,19 @@ function openDraft(id) {
 }
 
 function showAction(draft, action, name) {
-  get('drawer-error').textContent = '';
+  drawerError('');
   const submit = () => {
     const latest = state.drafts.find((item) => item.id === draft.id);
     if (!latest?.allowedActions.includes(action)) {
-      get('drawer-error').textContent = 'This action is no longer available.';
+      drawerError('This action is no longer available.');
       return;
     }
     if (latest.version !== draft.version) {
-      get('drawer-error').textContent = 'The draft changed. Keep a copy of your input, then reopen the action to use the latest revision.';
+      drawerError('The draft changed. Keep a copy of your input, then reopen the action to use the latest revision.');
       return;
     }
     if (['approve', 'buffer'].includes(action) && textUsage(latest.text, destinationFor(latest)).over) {
-      get('drawer-error').textContent = 'Shorten the copy before approval or Buffer handoff.';
+      drawerError('Shorten the copy before approval or Buffer handoff.');
       return;
     }
     const fields = payload();
@@ -611,11 +625,11 @@ function showAction(draft, action, name) {
     payload = () => {
       const time = utc();
       if (!Number.isFinite(time.getTime()) || time.getTime() <= Date.parse(state.now)) {
-        get('drawer-error').textContent = 'Choose a future UTC time.';
+        drawerError('Choose a future UTC time.');
         return null;
       }
       if (expiresAt && time.getTime() >= Date.parse(expiresAt)) {
-        get('drawer-error').textContent = 'Choose a UTC time before the idea expires.';
+        drawerError('Choose a UTC time before the idea expires.');
         return null;
       }
       return { scheduledAt: time.toISOString() };
@@ -792,11 +806,11 @@ function openDestinationForm() {
     const account = selectedAccount();
     const nameValue = name.value.trim();
     if (/^(x|twitter)$/i.test(nameValue)) {
-      get('drawer-error').textContent = 'Choose a destination name other than X or Twitter.';
+      drawerError('Choose a destination name other than X or Twitter.');
       return;
     }
     if (account?.provider === 'buffer' && !canMapBuffer(account)) {
-      get('drawer-error').textContent = 'Choose a discovered Buffer target on an account with available capacity.';
+      drawerError('Choose a discovered Buffer target on an account with available capacity.');
       return;
     }
     const payload = { brandId: brand.value, name: nameValue, network: network.value };
@@ -826,7 +840,8 @@ function openDestinationForm() {
   const updateTargets = () => {
     const item = selectedAccount();
     const isBuffer = item?.provider === 'buffer';
-    const matches = item?.targets.filter((entry) => isBuffer ? entry.network === network.value : entry.network === null) || [];
+    const matching = item?.targets.filter((entry) => entry.network === (isBuffer ? network.value : null)) || [];
+    const matches = isBuffer ? matching.filter((entry) => !entry.assigned) : matching;
     options(target, [['', isBuffer ? 'Choose a target' : 'No Metricool brand'], ...matches.map(({ id, name }) => [id, name])], target.value);
     target.labels[0].hidden = target.hidden = !item;
     target.disabled = !item;
@@ -837,7 +852,8 @@ function openDestinationForm() {
       selectedNetwork.limit == null ? 'No network limit.' : 'Network limit is ' + selectedNetwork.limit + ' ' + selectedNetwork.unit + '.',
       item && accountCapacity(item) + '.',
       item?.provider === 'metricool' && 'Manual handoff only.',
-      isBuffer && !matches.length && 'Discover matching targets from Channels before mapping this account.',
+      isBuffer && !matching.length && 'Discover matching targets from Channels before mapping this account.',
+      isBuffer && matching.length > 0 && !matches.length && 'All discovered targets for this network are already assigned.',
       isBuffer && item.plan === 'free' && item.count >= 3 && 'Archive a destination to free a slot.',
     ].filter(Boolean).join(' ');
   };
@@ -883,7 +899,7 @@ get('sign-out').addEventListener('click', () => {
   get('drawer').close();
   get('drawer-object').replaceChildren();
   get('drawer-form').replaceChildren();
-  get('drawer-error').textContent = '';
+  drawerError('');
   get('drawer-title').textContent = '';
   for (const id of ['agenda', 'ideas', 'queue', 'brand-filter', 'identity', 'week-range', 'idea-count', 'draft-count', 'reminders']) {
     get(id).replaceChildren();
