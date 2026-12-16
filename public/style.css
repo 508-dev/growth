@@ -167,11 +167,19 @@ dialog::backdrop { background: #28201970; }
 .account-card code { overflow-wrap: anywhere; }
 .catalog-back { justify-self: start; }
 
-.setup { max-width: 36rem; }
-.setup-command {
-  display: block; overflow-wrap: anywhere; background: var(--paper);
-  border: 1px solid var(--line); border-radius: 6px; padding: .6rem .75rem;
+.setup { max-width: 42rem; }
+.setup-instructions { display: grid; gap: .5rem; margin-top: .75rem; }
+.setup-command-row {
+  display: flex; flex-wrap: wrap; align-items: end; gap: .4rem .65rem;
+  padding: .55rem .7rem; background: var(--paper); border: 1px solid var(--line);
+  border-radius: 6px;
 }
+.setup-command-row > div { flex: 1 1 21rem; min-width: 0; }
+.setup-command { display: block; font-size: .85rem; }
+.setup-command span { white-space: nowrap; }
+.setup-command-row button { font-size: .8rem; padding: .35rem .55rem; }
+#setup-command-status:empty { display: none; }
+#setup-form .primary { margin-top: .35rem; }
 #setup-reveal { display: grid; gap: .65rem; margin-top: 1rem; }
 #setup-reveal .notice { margin: 0; }
 #setup-token { width: 100%; min-height: 3.75rem; font-family: monospace; resize: vertical; }

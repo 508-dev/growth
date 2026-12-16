@@ -801,7 +801,12 @@ function openAccountForm() {
   const { form, finish } = catalogForm('Add provider account', 'Save account', () => {
     const payload = { id: id.value, name: name.value.trim(), provider: provider.value, remoteId: remoteId.value.trim() };
     if (provider.value === 'buffer') payload.plan = plan.value;
-    write('/accounts', payload, ({ account }) => manageChannels(account.name + ' added. Set ' + account.env + ' on the server if needed, then discover targets.'));
+    write('/accounts', payload, ({ account }) => {
+      const next = state.settingsEnabled && !account.ready
+        ? ' Use Set token on the account or configure ' + account.env + ' on the server, then discover targets.'
+        : account.ready ? ' Discover targets when ready.' : ' Configure ' + account.env + ' on the server, then discover targets.';
+      manageChannels(account.name + ' added.' + next);
+    });
   });
   const provider = field(form, 'account-provider', 'Provider', node('select'));
   options(provider, [['buffer', 'Buffer'], ['metricool', 'Metricool · manual handoff']]);
@@ -827,9 +832,12 @@ function openAccountForm() {
     if (buffer) remoteId.removeAttribute('pattern');
     else remoteId.pattern = '[0-9]+';
     const suffix = id.validity.patternMismatch || !id.value ? '<ACCOUNT_ID>' : id.value.toUpperCase().replaceAll('-', '_');
-    guidance.textContent = 'Use a lowercase account ID beginning with a letter. Set the token on the server as POSTBOX_' +
-      provider.value.toUpperCase() + '_' + suffix + '. ' +
-      (buffer ? 'Discover targets after saving.' : 'Metricool supports manual handoff only.');
+    const env = 'POSTBOX_' + provider.value.toUpperCase() + '_' + suffix;
+    const tokenHint = state.settingsEnabled
+      ? 'After saving, use Set token on the account or configure ' + env + ' on the server.'
+      : 'Configure ' + env + ' on the server.';
+    guidance.textContent = 'Use a lowercase account ID beginning with a letter. ' + tokenHint +
+      (buffer ? '' : ' Metricool supports manual handoff only.');
   };
   provider.addEventListener('change', update);
   id.addEventListener('input', update);
@@ -1006,7 +1014,7 @@ async function openFederation() {
     if (panel !== view || !get('drawer').open) return;
     results.replaceChildren();
     if (!peers.length) {
-      results.append(node('p', 'No instances configured. Add peers on the server to see their read-only brand summaries.', 'empty'));
+      results.append(node('p', 'No instances configured. Set POSTBOX_PEERS_FILE on the server to a JSON file listing peers for read-only brand summaries.', 'empty'));
     }
     for (const peer of peers) {
       const card = node('section', null, 'account-card');
@@ -1122,6 +1130,8 @@ setupForm.addEventListener('submit', async (event) => {
     if (typeof result.token !== 'string' || !result.token) throw new Error('Postbox did not return an owner token.');
     setupForm.reset();
     setupForm.hidden = true;
+    get('setup-instructions').hidden = true;
+    get('setup-command-status').textContent = '';
     get('setup-token').value = result.token;
     get('setup-reveal').hidden = false;
     get('setup-token').focus();
@@ -1132,6 +1142,26 @@ setupForm.addEventListener('submit', async (event) => {
     submit.disabled = false;
   }
 });
+
+for (const control of document.querySelectorAll('[data-copy-command]')) {
+  control.addEventListener('click', async () => {
+    const command = get(control.dataset.copyCommand);
+    const status = get('setup-command-status');
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      status.textContent = 'Command copied.';
+    } catch {
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(command);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      status.textContent = selection ? 'Copy the selected command manually.' : 'Select and copy the command manually.';
+    }
+  });
+}
 
 get('setup-copy').addEventListener('click', async () => {
   try {

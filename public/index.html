@@ -20,9 +20,19 @@
     <section id="setup" class="signin setup" aria-labelledby="setup-title" hidden>
       <p class="eyebrow">First-run setup</p>
       <h1 id="setup-title">Set up Postbox</h1>
+      <div id="setup-instructions" class="setup-instructions">
+        <p class="subtle">Generate a setup code, then add your first brand.</p>
+        <div class="setup-command-row">
+          <div><p class="subtle">Docker Compose host</p><code id="setup-compose-command" class="setup-command">docker compose exec app node cli.mjs <span>setup-code</span></code></div>
+          <button id="setup-copy-command" type="button" data-copy-command="setup-compose-command">Copy command</button>
+        </div>
+        <div class="setup-command-row">
+          <div><p class="subtle">Coolify or native app terminal</p><code id="setup-native-command" class="setup-command">node cli.mjs <span>setup-code</span></code></div>
+          <button id="setup-copy-native-command" type="button" data-copy-command="setup-native-command">Copy command</button>
+        </div>
+        <p id="setup-command-status" class="subtle" role="status"></p>
+      </div>
       <form id="setup-form">
-        <p class="subtle">Generate a setup code on the host, then add your first brand.</p>
-        <code class="setup-command">docker compose exec app node cli.mjs setup-code</code>
         <label for="setup-code">Setup code</label>
         <input id="setup-code" type="password" autocomplete="off" required>
         <label for="setup-name">Brand name</label>
