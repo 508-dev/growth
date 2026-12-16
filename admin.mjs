@@ -3,6 +3,7 @@ import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, w
 import { join } from 'node:path';
 import { provision, validate } from './config.mjs';
 
+const setupAttemptLimit = 5;
 const hash = value => createHash('sha256').update(value).digest('hex');
 
 function readOptional(path) {
@@ -54,6 +55,7 @@ export function issueSetupCode(dir, instanceId, clock = Date.now) {
 export function createAdmin({ dir, config, clock = Date.now }) {
   const configPath = join(dir, 'config.json');
   const setupPath = join(dir, 'setup-code.json');
+  const attemptsPath = join(dir, 'setup-code-attempts.json');
   const tokenDir = join(dir, 'provider-tokens');
   const claimed = () => !isPending(config);
 
@@ -65,9 +67,17 @@ export function createAdmin({ dir, config, clock = Date.now }) {
   function setup({ code, id, name, timezone }, HttpError) {
     if (claimed()) throw new HttpError(409, 'already_claimed', 'Postbox is already set up.');
     const saved = JSON.parse(readOptional(setupPath) ?? 'null');
-    if (!saved || saved.instanceId !== config.instanceId || !(saved.expiresAt > clock())
-      || typeof code !== 'string' || code.length !== 32 || hash(code) !== saved.hash) {
-      throw new HttpError(403, 'invalid_setup_code', 'The setup code is invalid or expired.');
+    const invalidCode = () => new HttpError(403, 'invalid_setup_code', 'The setup code is invalid or expired.');
+    if (!saved || saved.instanceId !== config.instanceId || !(saved.expiresAt > clock())) throw invalidCode();
+
+    const previous = JSON.parse(readOptional(attemptsPath) ?? 'null');
+    const attempts = previous?.hash === saved.hash ? previous.attempts : 0;
+    if (attempts >= setupAttemptLimit) {
+      throw new HttpError(429, 'setup_attempts_exhausted', 'Too many setup attempts. Generate a new setup code.');
+    }
+    if (typeof code !== 'string' || code.length !== 32 || hash(code) !== saved.hash) {
+      writePrivate(attemptsPath, JSON.stringify({ hash: saved.hash, attempts: attempts + 1 }));
+      throw invalidCode();
     }
     const next = { ...config, brands: [{ id, name, timezone }], users: [] };
     let token;
@@ -77,7 +87,10 @@ export function createAdmin({ dir, config, clock = Date.now }) {
       throw new HttpError(400, 'invalid_input', error.message);
     }
     commit(next);
-    // Persisted ownership consumes the code even if its hash file remains.
+    // A cleanup failure must still return the owner token after config is committed.
+    for (const path of [setupPath, attemptsPath]) {
+      try { remove(path); } catch { /* Ownership already prevents replay. */ }
+    }
     return { token };
   }
 

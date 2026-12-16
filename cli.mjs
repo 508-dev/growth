@@ -96,7 +96,7 @@ function databaseUrl() {
 function serverConfig() {
   if (lstatSync(file, { throwIfNoEntry: false })) return readConfig({ allowPending: true });
   const remnants = readdirSync(dir).some(name => name.startsWith('config.json') || name.endsWith('.key')
-    || /^(?:growth|postbox)\.sqlite(?:$|-)/.test(name) || name === 'provider-tokens' || name === 'setup-code.json' || name === 'postgres.enabled');
+    || /^(?:growth|postbox)\.sqlite(?:$|-)/.test(name) || name === 'provider-tokens' || name.startsWith('setup-code') || name === 'postgres.enabled');
   if (remnants) throw new Error('Cannot set up Postbox because existing configuration or database files were found.');
   const config = newInstance([]);
   writePrivate(file, JSON.stringify(config, null, 2) + '\n');
@@ -105,6 +105,7 @@ function serverConfig() {
 
 async function serve() {
   const { createApp } = await import('./server.mjs');
+  const { StorageError } = await import('./database.mjs');
   const port = Number(process.env.PORT || 3080);
   const host = process.env.HOST || '127.0.0.1';
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid PORT');
@@ -122,9 +123,16 @@ async function serve() {
     const config = serverConfig();
     const admin = createAdmin({ dir, config });
     try {
-      app = await createApp({ dbPath, databaseUrl: url, config, admin });
+      app = await createApp({
+        dbPath, databaseUrl: url, requireExisting: !!marked, config, admin,
+        onDisconnect() {
+          // The session lock is gone. A fresh process must reconcile any in-flight drafts.
+          console.error('PostgreSQL session lost. Restart Postbox to recover.');
+          process.exit(1);
+        },
+      });
     } catch (error) {
-      if (url) throw new Error('Could not open the configured PostgreSQL database.');
+      if (url && !(error instanceof StorageError)) throw new Error('Could not open the configured PostgreSQL database.');
       throw error;
     }
     if (url && !marked) writePrivate(postgresMarker, 'postgresql\n');
@@ -134,7 +142,13 @@ async function serve() {
     const displayHost = address.family === 'IPv6' ? '[' + address.address + ']' : address.address;
     console.log('Postbox is listening at http://%s:%d', displayHost, address.port);
   } catch (error) {
-    try { await app?.close(); } finally { lock.close(); }
+    try {
+      await app?.close();
+    } catch {
+      console.error('Could not close the Postbox database.');
+    } finally {
+      lock.close();
+    }
     throw error;
   }
   const stop = () => {
@@ -209,10 +223,11 @@ async function run() {
       const dbPath = databasePath();
       if (!lstatSync(dbPath, { throwIfNoEntry: false })) throw new Error('No SQLite database found to migrate.');
       const { instanceId } = readConfig();
-      const { importSqlite } = await import('./database.mjs');
+      const { importSqlite, StorageError } = await import('./database.mjs');
       try {
         await importSqlite({ dbPath, databaseUrl: url, instanceId });
-      } catch {
+      } catch (error) {
+        if (error instanceof StorageError) throw error;
         throw new Error('SQLite import failed. Check the source database and confirm the PostgreSQL target is empty and reachable.');
       }
       writePrivate(postgresMarker, 'postgresql\n');

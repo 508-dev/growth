@@ -210,6 +210,8 @@ test('PostgreSQL startup fails closed without required settings or an explicit S
   const legacy = join(data, 'growth.sqlite');
   writeFileSync(legacy, '');
   assert.throws(() => run({ DATABASE_URL: 'invalid' }, 'serve'), /Run migrate-postgres/);
+  assert.throws(() => run({ DATABASE_URL: 'invalid' }, 'migrate-postgres'), /SQLite source is missing the Postbox schema/);
+  assert.throws(() => statSync(join(data, 'postgres.enabled')), { code: 'ENOENT' });
   assert.throws(() => statSync(join(data, 'postbox.sqlite')), { code: 'ENOENT' });
   writeFileSync(join(data, 'postgres.enabled'), 'postgresql\n');
   assert.throws(() => run({}, 'serve'), /requires its PostgreSQL connection settings/);

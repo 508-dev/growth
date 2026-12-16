@@ -37,6 +37,8 @@ test('claims an instance once with a rotating, expiring setup code and persists 
   }
   const { token } = admin.setup({ ...brand, code: validCode }, HttpError);
   assert.equal(admin.claimed(), true);
+  assert.throws(() => statSync(join(dir, 'setup-code.json')), { code: 'ENOENT' });
+  assert.throws(() => statSync(join(dir, 'setup-code-attempts.json')), { code: 'ENOENT' });
   assert.equal(createHash('sha256').update(token).digest('hex') === config.users[0].tokenHash, true);
   assert.throws(() => admin.setup({ ...brand, code: validCode }, HttpError), { status: 409 });
   assert.throws(() => admin.saveBrand(brand, HttpError), { status: 409 });
@@ -65,4 +67,22 @@ test('provider tokens use separate private files and can be replaced or removed'
   admin.setToken('buffer', 'studio', null, HttpError);
   assert.equal(admin.getToken('buffer', 'studio'), undefined);
   assert.throws(() => admin.setToken('buffer', 'studio', 'bad\ntoken', HttpError), { status: 400 });
+});
+
+test('failed setup attempts persist across restart and a new code restores access', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-setup-attempts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = newInstance([]);
+  const brand = { id: 'press', name: 'Small Press', timezone: 'UTC' };
+  const code = issueSetupCode(dir, config.instanceId);
+  const wrong = { ...brand, code: 'wrong' };
+  let admin = createAdmin({ dir, config });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    assert.throws(() => admin.setup(wrong, HttpError), { status: 403 });
+  }
+  admin = createAdmin({ dir, config });
+  assert.throws(() => admin.setup({ ...brand, code }, HttpError), { status: 429 });
+  const replacement = issueSetupCode(dir, config.instanceId);
+  assert.ok(admin.setup({ ...brand, code: replacement }, HttpError).token);
+  assert.equal(admin.claimed(), true);
 });
