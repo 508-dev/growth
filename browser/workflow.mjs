@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,7 +13,7 @@ import { discoverNative, publishNative } from '../native.mjs';
 
 let fixtureNumber = 0;
 
-async function desk(t, { sendBuffer, discover, publish, separate = false, timers = false } = {}) {
+async function desk(t, { sendBuffer, discover, publish, inferenceFetch = () => assert.fail("Unexpected inference call"), separate = false, timers = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
   const config = newInstance(structuredClone(demoBrands));
   if (separate) config.brands[0].overview = false;
@@ -27,7 +27,7 @@ async function desk(t, { sendBuffer, discover, publish, separate = false, timers
   const now = new Date('2030-06-03T17:00:00Z');
   await seedDemo({ config, dbPath, databaseUrl, token, now });
   const admin = createAdmin({ dir, config });
-  const app = await createApp({ config, admin, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
+  const app = await createApp({ config, admin, dataDir: dir, inferenceFetch, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
   let browser;
   t.after(async () => {
     await browser?.close();
@@ -93,7 +93,7 @@ test('owner sees only the remote brands permitted by the peer reader', async t =
 
 test('owner plans, approves and hands off a manual idea in the browser', async t => {
   const { page, capture } = await desk(t);
-  assert.equal(await page.innerText('#week-title'), 'This week’s posts');
+  assert.equal(await page.innerText('#week-title'), 'Weekly planner');
   await page.click('.wordmark');
   await capture('week');
   await page.click('#agenda .gap');
@@ -107,16 +107,16 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
   assert.equal(await page.inputValue('#idea-brand'), 'tide');
   await page.fill('#idea-title', 'Islands by night');
   await page.fill('#idea-body', 'Interview the crew of the last ferry.');
-  await page.click('#drawer-form button');
+  await page.click('#drawer-form button.primary');
   await page.selectOption('#draft-channel', 'linkedin');
   const copy = 'Meet the crew who keep the islands connected long after sunset.';
   await page.fill('#draft-text', copy);
-  await page.click('#drawer-form button');
+  await page.click('#drawer-form button.primary');
   const act = async (name, input) => {
     await page.click('[data-action="' + name + '"]');
     if (input) await input();
-    await page.click('#drawer-form button');
-    await page.locator('#drawer-form button').waitFor({ state: 'detached' });
+    await page.click('#drawer-form button.primary');
+    await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
     assert.equal(await page.textContent('#drawer-error'), '');
   };
   await act('submit');
@@ -127,7 +127,7 @@ test('owner plans, approves and hands off a manual idea in the browser', async t
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), copy);
   await act('handoff');
   await page.locator('#drawer').getByText('Handed off', { exact: true }).waitFor();
-  await page.click('summary');
+  await page.click('.history summary');
   await capture('handoff');
   await page.click('#close-drawer');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -158,7 +158,7 @@ test('an uncertain Buffer draft stays actionable after its fare expires', async 
   await page.locator('#queue .card').first().click();
   assert.match(await page.innerText('#drawer-object'), /expires/i);
   await page.click('[data-action="buffer"]');
-  await page.click('#drawer-form button');
+  await page.click('#drawer-form button.primary');
   await page.getByText(message, { exact: true }).waitFor();
   await page.click('#close-drawer');
   assert.equal(await page.locator('#agenda .day').first().locator('.gap').count(), 0);
@@ -170,7 +170,7 @@ test('an uncertain Buffer draft stays actionable after its fare expires', async 
   await page.click('[data-action="resolve"]');
   await page.selectOption('#buffer-found', 'yes');
   await capture('reconcile');
-  await page.click('#drawer-form button');
+  await page.click('#drawer-form button.primary');
   await page.locator('#drawer').getByText('Buffer draft', { exact: true }).waitFor();
   assert.equal(attempts, 1);
 });
@@ -236,6 +236,7 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
   async function add(provider, id, name, remoteId) {
     await page.click('#add-account');
     await page.selectOption('#account-provider', provider);
+    await page.click('.account-fields > summary');
     await page.fill('#account-id', id);
     await page.fill('#account-name', name);
     await page.fill('#account-remote-id', remoteId);
@@ -243,7 +244,7 @@ test('configure accounts and hand an approved draft to the chosen Buffer channel
     assert.ok((await page.innerText('#account-env-guide')).includes(variable));
     await confirm();
     await page.waitForSelector('#add-account');
-    assert.ok((await page.innerText('#drawer-object')).includes(variable));
+    assert.ok((await page.textContent('#drawer-object')).includes(variable));
   }
   await add('buffer', 'harbour', 'Harbour desk', 'org-harbour');
   for (const [id, name, remoteId, brand] of [
@@ -307,7 +308,7 @@ Take the early boat for a whole day on the coast. From the pier, follow the blue
 The fare covers a passenger ticket in both directions. Check seats, departure dates and the last return sailing before you book. Fares may change as the boat fills up.
 
 Bookmark this route for your next coastal getaway.`);
-  assert.match(await page.innerText('#draft-text-count'), /501.*500.*UTF-16 units.*1 UTF-16 unit over/);
+  assert.match(await page.innerText('#draft-text-count'), /1 over the limit/);
   await confirm();
   const act = async action => {
     await page.click('[data-action="' + action + '"]');
@@ -347,7 +348,8 @@ test('the composer counts links per destination and preserves the original copy'
   const url = 'https://tide.example/guides/port-vale/lighthouse-walk?season=summer&route=coastal';
   await page.selectOption('#draft-channel', 'linkedin');
   await page.fill('#draft-text', intro + url);
-  const counter = page.locator('#draft-text-count');
+  await page.click('#drawer-form .copy-usage summary');
+  const counter = page.locator('#drawer-form .copy-usage details p');
   assert.ok((await counter.innerText()).startsWith((intro.length + 24) + ' / 3000'));
   assert.match(await counter.innerText(), /24 units/);
   await capture('linkedin-links');
@@ -357,16 +359,19 @@ test('the composer counts links per destination and preserves the original copy'
   assert.ok((await counter.innerText()).startsWith(expected + ' / 300'));
   assert.match(await counter.innerText(), /host plus up to 16 more graphemes/);
   await capture('bluesky-links');
-  await page.click('#drawer-form button');
+  await page.click('#drawer-form button.primary');
   await page.click('[data-action="edit"]');
   assert.equal(await page.inputValue('#edit-text'), intro + url);
-  assert.ok((await page.innerText('#edit-text-count')).startsWith(expected + ' / 300'));
+  assert.ok((await page.innerText('#edit-text-count')).startsWith(String(300 - expected)));
 });
 
 test('a focused queue card survives the reminder refresh as priorities change', async t => {
   const { page, now, capture } = await desk(t, { timers: true });
   await page.locator('#reminders .due-reminder').press('Enter');
   const focused = page.locator(':focus');
+  assert.equal(await page.locator('#queue .card').count(), 1);
+  await page.click('#clear-queue-filter');
+  await page.locator('#queue .card').first().focus();
   const key = await focused.getAttribute('data-focus-key');
   assert.match(key, /^draft:/);
   now.setUTCHours(now.getUTCHours() + 24);
@@ -444,10 +449,14 @@ test('owner verifies six direct destinations and confirms posts through mocked p
     const id = 'direct-' + provider.replace('_', '-');
     await page.click('#add-account');
     await page.selectOption('#account-provider', provider);
+    await page.click('.account-fields > summary');
     await page.fill('#account-id', id);
     await page.fill('#account-name', name);
     await page.fill('#account-remote-id', remoteId);
-    if (provider === 'instagram') await capture('direct-account');
+    if (provider === 'instagram') {
+      await page.click('.account-fields > summary');
+      await capture('direct-account');
+    }
     await confirm();
     await page.click('[data-account-token="' + id + '"]');
     await page.fill('#provider-token', 'fictional-' + id);
@@ -490,6 +499,8 @@ test('owner verifies six direct destinations and confirms posts through mocked p
       await capture('direct-confirm');
       await page.setViewportSize({ width: 390, height: 844 });
       assert.ok(await page.locator('#drawer').evaluate(el => el.scrollWidth <= el.clientWidth));
+      await page.locator('.publish-preview').scrollIntoViewIfNeeded();
+      await page.locator('#drawer-form button.primary').scrollIntoViewIfNeeded();
       await capture('direct-mobile');
       await page.setViewportSize({ width: 1440, height: 1024 });
     }
@@ -504,6 +515,9 @@ test('owner verifies six direct destinations and confirms posts through mocked p
       await page.getByText(/Published post ID/).waitFor();
     }
     await page.locator('#drawer').getByText('Published', { exact: true }).waitFor();
+    if (provider === 'bluesky') {
+      assert.equal(await page.getAttribute('.view-post-link', 'href'), 'https://bsky.app/profile/' + encodeURIComponent(did) + '/post/abc');
+    }
     if (provider === 'instagram') await capture('direct-published');
     await page.click('#close-drawer');
   }
@@ -539,4 +553,250 @@ test('owner verifies six direct destinations and confirms posts through mocked p
     await page.click('#close-drawer');
   }
   assert.deepEqual(externalRequests, []);
+});
+
+test('plan from a future gap, protect unsaved work and schedule in the brand timezone', async t => {
+  const { page, capture, token } = await desk(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const click = selector => page.click(selector);
+  const confirm = () => click('#drawer-form button.primary');
+  const action = name => click('[data-action="' + name + '"]');
+  await click('#week-prev');
+  assert.equal(await page.locator('#agenda .gap').count(), 0);
+  await click('#week-today');
+  await click('#week-next');
+  await click('[data-focus-key="gap:2030-06-14:tide"]');
+  assert.equal(await page.inputValue('#idea-brand'), 'tide');
+  await page.fill('#idea-title', 'Night boats return');
+  await confirm();
+  await page.selectOption('#draft-channel', 'linkedin');
+  const copy = 'The night ferry returns on Friday. Meet us at the north pier.';
+  await page.fill('#draft-text', copy);
+  const dismiss = async trigger => {
+    const dialog = page.waitForEvent('dialog').then(async prompt => {
+      assert.equal(prompt.type(), 'confirm');
+      await prompt.dismiss();
+    });
+    await Promise.all([dialog, trigger()]);
+  };
+  await dismiss(() => page.keyboard.press('Escape'));
+  assert.equal(await page.inputValue('#draft-text'), copy);
+  await confirm();
+  await action('submit');
+  await confirm();
+  await action('edit');
+  await page.fill('#edit-text', copy + ' Bring a jacket.');
+  await dismiss(() => action('approve'));
+  await dismiss(() => click('#close-drawer'));
+  assert.match(await page.inputValue('#edit-text'), /jacket/);
+  await confirm();
+  await action('submit');
+  await confirm();
+  await action('approve');
+  await confirm();
+  await action('schedule');
+  assert.match(await page.inputValue('#scheduled-at'), /^2030-06-14T/);
+  await page.fill('#scheduled-at', '2031-03-09T02:30');
+  await confirm();
+  assert.ok(await page.isVisible('#scheduled-at'));
+  await page.fill('#scheduled-at', '2030-11-03T01:30');
+  await page.waitForSelector('#scheduled-at-occurrence');
+  await page.fill('#scheduled-at', '2030-06-14T18:30');
+  assert.match(await page.innerText('#scheduled-at-preview'), /01:30/);
+  await capture('schedule-local');
+  await confirm();
+  await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
+  await click('#close-drawer');
+  await page.locator('#agenda .slot').filter({ hasText: 'Night boats return' }).waitFor();
+  assert.ok(await page.locator('#queue .queue-snippet').filter({ hasText: 'jacket' }).count());
+  const res = await fetch(page.url() + 'api/v1/state', { headers: { Authorization: 'Bearer ' + token } });
+  const saved = (await res.json()).drafts.find(draft => draft.text.includes('jacket'));
+  assert.equal(saved.scheduledAt, '2030-06-15T01:30:00.000Z');
+  assert.equal(saved.scheduledDate, '2030-06-14');
+});
+
+// Draw a small deterministic stand-in for an image model's response.
+function coastFixture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 480;
+  const ctx = canvas.getContext('2d');
+  const sky = ctx.createLinearGradient(0, 0, 0, 280);
+  sky.addColorStop(0, '#ea7358');
+  sky.addColorStop(1, '#ffdd96');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, 480, 480);
+  ctx.fillStyle = '#fff5cc';
+  ctx.beginPath();
+  ctx.arc(160, 201, 77, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#417e83';
+  ctx.fillRect(0, 265, 480, 215);
+  for (let i = 0; i < 45; i++) {
+    ctx.fillStyle = i % 2 ? '#ffe2a2' : '#f0a06d';
+    ctx.fillRect(86 + i * 57 % 118, 266 + i * 4, 22 + i % 7 * 5, 2);
+  }
+  for (const [color, path] of [
+    ['#28546a', 'M0 206 L90 240 L134 271 L0 281 Z'],
+    ['#132f41', 'M480 204 L367 225 L308 277 L245 312 L480 379 Z'],
+    ['#0c2537', 'M0 320 L103 368 L177 430 L254 480 H0 Z'],
+    ['#fff1d4', 'M345 131 H371 L380 252 H337 Z'],
+    ['#c55236', 'M342 174 H374 L376 202 H340 Z M333 127 L358 104 L382 127 Z'],
+    ['#132f41', 'M333 127 H383 V136 H333 Z M354 148 h8 v13 h-8 Z M352 228 h12 v24 h-12 Z'],
+  ]) {
+    ctx.fillStyle = color;
+    ctx.fill(new Path2D(path));
+  }
+  return canvas.toDataURL();
+}
+
+test('owner configures optional inference, previews text and edits a generated image with mocked requests', async t => {
+  const previous = process.env.POSTBOX_INFERENCE_GATEWAYS;
+  process.env.POSTBOX_INFERENCE_GATEWAYS = 'https://models.example/openai/v1/';
+  t.after(() => {
+    if (previous === undefined) delete process.env.POSTBOX_INFERENCE_GATEWAYS;
+    else process.env.POSTBOX_INFERENCE_GATEWAYS = previous;
+  });
+  const requests = [];
+  const release = Promise.withResolvers();
+  let image;
+  const copy = 'Bring a pair of walking shoes. The path from Port Vale pier to the lighthouse is open for the weekend.';
+  const revised = 'Walk the coast from Port Vale pier to the lighthouse this weekend.';
+  const { page, capture, editor } = await desk(t, {
+    inferenceFetch: async (url, options) => {
+      assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
+      const body = JSON.parse(options.body);
+      requests.push(body);
+      if (requests.length === 2) await release.promise;
+      const message = body.modalities ? { images: [{ image_url: { url: image } }] }
+        : { content: requests.length === 1 ? copy : revised };
+      return Response.json({ choices: [{ message }] });
+    },
+  });
+  image = await page.evaluate(coastFixture);
+  const click = selector => page.click(selector);
+  const keepEditing = async () => {
+    const warning = page.waitForEvent('dialog').then(dialog => dialog.dismiss());
+    await Promise.all([warning, page.keyboard.press('Escape')]);
+    assert.ok(await page.isVisible('#drawer'));
+  };
+  const run = async () => {
+    await Promise.all([page.waitForResponse('**/inference/generate'), click('#assistant-run')]);
+    await page.waitForSelector('#assistant-panel:not([aria-busy])');
+  };
+  await click('#settings');
+  await click('#inference-add');
+  await page.fill('#inference-name', 'Studio models');
+  await keepEditing();
+  assert.equal(await page.inputValue('#inference-name'), 'Studio models');
+  await page.fill('#inference-key', 'discard-me');
+  await page.selectOption('#inference-provider', 'openrouter');
+  assert.equal(await page.inputValue('#inference-key'), '');
+  await page.locator('#inference-save').scrollIntoViewIfNeeded();
+  await capture('assistant-setup');
+  await page.fill('#inference-key', 'synthetic-browser-credential');
+  await click('#inference-save');
+  await page.waitForSelector('[data-inference-edit]');
+  await click('[data-inference-edit]');
+  assert.equal(await page.inputValue('#inference-key'), '');
+  await click('#inference-cancel');
+  await click('#close-drawer');
+  assert.equal(requests.length, 0);
+  await page.locator('#ideas .card').filter({ hasText: 'Port Vale' }).click();
+  await page.selectOption('#draft-channel', 'linkedin');
+  await click('#assistant-panel > summary');
+  await page.fill('#assistant-prompt', 'Invite readers to walk the coastal path from Port Vale pier to the lighthouse.');
+  await run();
+  assert.equal(await page.inputValue('#draft-text'), '');
+  assert.equal(await page.innerText('#assistant-copy-preview'), copy);
+  assert.ok(!JSON.stringify(requests).includes('Reader guide'));
+  await capture('assistant-copy');
+  await page.fill('#draft-text', 'My own version');
+  assert.ok(await page.isDisabled('#assistant-apply'));
+  await page.selectOption('#assistant-operation', 'edit-text');
+  await page.fill('#assistant-prompt', 'Make this invitation shorter.');
+  const request = page.waitForRequest('**/inference/generate');
+  const running = run();
+  await request;
+  try {
+    await keepEditing();
+    await click('#drawer-form button.primary');
+    assert.match(await page.innerText('#assistant-status'), /Wait for the assistant/);
+  } finally {
+    release.resolve();
+    await running;
+  }
+  assert.ok(JSON.stringify(requests[1]).includes('My own version'));
+  await click('#assistant-apply');
+  assert.equal(await page.inputValue('#draft-text'), revised);
+  assert.match(await page.innerText('#draft-text-count'), new RegExp(String(3000 - revised.length)));
+  assert.equal(await page.locator('#queue .card').count(), 7);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.selectOption('#assistant-operation', 'generate-image');
+  await page.fill('#assistant-prompt', 'A lighthouse above the bay at sunset, in the style of a vintage travel poster.');
+  await run();
+  await page.locator('#assistant-image-preview').evaluate(element => element.decode());
+  assert.ok(await page.locator('#drawer').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await capture('assistant-image');
+  const warning = page.waitForEvent('dialog').then(async dialog => {
+    assert.match(dialog.message(), /download/i);
+    await dialog.dismiss();
+  });
+  await Promise.all([warning, click('#drawer-form button.primary')]);
+  assert.ok(await page.isVisible('#assistant-download'));
+  await page.selectOption('#assistant-operation', 'edit-image');
+  await page.selectOption('#assistant-image-source', 'last');
+  await page.fill('#assistant-prompt', 'Warm up the sky.');
+  const original = image;
+  // A high-entropy PNG exercises downloads too large to use as navigable data URLs.
+  image = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1024;
+    const ctx = canvas.getContext('2d');
+    const pixels = ctx.createImageData(1024, 1024);
+    for (let i = 0; i < pixels.data.length; i += 65536) {
+      crypto.getRandomValues(pixels.data.subarray(i, i + 65536));
+    }
+    ctx.putImageData(pixels, 0, 0);
+    return canvas.toDataURL();
+  });
+  assert.ok(image.length > 2 * 1024 * 1024);
+  await run();
+  assert.equal(requests[3].messages[0].content[1].image_url.url, original);
+  await page.selectOption('#assistant-operation', 'edit-text');
+  assert.match(await page.getAttribute('#assistant-download', 'href'), /^blob:/);
+  const [download] = await Promise.all([page.waitForEvent('download'), click('#assistant-download')]);
+  assert.equal(download.suggestedFilename(), 'postbox-image.png');
+  assert.ok((await readFile(await download.path())).equals(Buffer.from(image.split(',')[1], 'base64')));
+  await click('#drawer-form button.primary');
+  await click('[data-action="edit"]');
+  assert.equal(await page.inputValue('#edit-text'), revised);
+  assert.equal(await page.inputValue('#assistant-operation'), 'edit-text');
+  await click('#close-drawer');
+  await click('#settings');
+  await click('[data-inference-remove]');
+  await click('#inference-confirm-remove');
+  await page.locator('[data-inference-remove]').waitFor({ state: 'detached' });
+  await click('#inference-add');
+  await page.selectOption('#inference-provider', 'litellm');
+  assert.equal(await page.inputValue('#inference-gateway'), 'https://models.example/openai/v1');
+  await page.fill('#inference-name', 'Studio gateway');
+  await page.fill('#inference-key', 'test-gateway-key');
+  await page.fill('#inference-image-model', 'studio-illustrator');
+  await page.check('#inference-inline');
+  await click('#inference-save');
+  await click('[data-inference-edit]');
+  assert.ok(await page.isChecked('#inference-inline'));
+  await page.check('#inference-clear-key');
+  await page.locator('#inference-save').scrollIntoViewIfNeeded();
+  await capture('assistant-gateway');
+  const [save] = await Promise.all([page.waitForRequest('**/inference/save'), click('#inference-save')]);
+  assert.equal(save.postDataJSON().apiKey, '');
+  await page.waitForSelector('#inference-add:enabled');
+  await click('#close-drawer');
+  await click('#sign-out');
+  await page.fill('#token', editor);
+  await click('#signin-form button');
+  await page.locator('#ideas .card').first().click();
+  assert.equal(await page.locator('#assistant-panel').count(), 0);
+  assert.equal(requests.length, 4);
 });

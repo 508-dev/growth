@@ -8,6 +8,7 @@ data/
 config.json
 config.json.new
 provider-tokens/
+inference.json*
 peers.json
 setup-code*.json
 postgres.enabled

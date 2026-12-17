@@ -8,12 +8,17 @@ import { readFederation } from './federation.mjs';
 import { sendBufferDraft } from './buffer.mjs';
 import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
+import { createInference } from './inference.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.js', ['assistant.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.css', ['assistant.css', 'text/css; charset=utf-8']],
+  ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
+  ['/calendar.css', ['calendar.css', 'text/css; charset=utf-8']],
   ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
@@ -50,7 +55,7 @@ function instant(value, key) {
   return canonical;
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 65536) {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'unsupported_media_type', 'Send application/json.');
   }
@@ -59,9 +64,9 @@ async function readJson(request) {
   // Keep the socket available for the error response when exiting early.
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 65536) {
+    if (size > maxBytes) {
       request.resume();
-      throw new HttpError(413, 'body_too_large', 'Request body exceeds 64 KiB.');
+      throw new HttpError(413, 'body_too_large', 'Request body exceeds ' + maxBytes / 1024 + ' KiB.');
     }
     chunks.push(chunk);
   }
@@ -128,7 +133,9 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
+export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, dataDir,
+  inferenceFetch, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
+  const inference = admin && dataDir && createInference({ dir: dataDir, HttpError, fetchImpl: inferenceFetch });
   const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
   const sql = query => db.prepare(query);
@@ -228,7 +235,9 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         bufferChannels: channels.filter(channel => channel.canBuffer && !channel.archived).map(channel => channel.id),
       };
     });
-    const accounts = user.role === 'owner' ? { accounts: await catalog.accounts(), settingsEnabled: !!admin } : {};
+    const accounts = user.role === 'owner' ? {
+      accounts: await catalog.accounts(), settingsEnabled: !!admin, inference: inference?.info(),
+    } : {};
     return {
       ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
       ...accounts, ideas, drafts, activity, gaps,
@@ -443,7 +452,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     if (request.method === 'GET' && staticFiles.has(path)) {
       const [file, mime] = staticFiles.get(path);
       const contents = await readFile(new URL(`./public/${file}`, import.meta.url));
-      response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+      response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
       response.setHeader('Content-Type', mime);
       response.end(contents);
       return;
@@ -473,6 +482,17 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     if (user.role === 'reader') throw new HttpError(403, 'forbidden', 'This token can access the summary only.');
     if (request.method === 'GET' && path === '/api/v1/state') return db.transaction(() => snapshot(user, false));
     if (request.method !== 'POST') missing();
+    if (path.startsWith('/api/v1/inference/')) {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Only the owner can use the assistant.');
+      if (!inference) missing();
+      if (path === '/api/v1/inference/save') return inference.save(await readJson(request));
+      if (path === '/api/v1/inference/remove') return inference.remove(await readJson(request));
+      if (path === '/api/v1/inference/generate') {
+        // One 6 MiB raster encoded as base64, plus the normal allowance for instructions.
+        return inference.generate(await readJson(request, 8 * 1024 * 1024 + 65536));
+      }
+      missing();
+    }
     if (path === '/api/v1/brands') {
       if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Brand management requires an owner.');
       if (!admin) missing();

@@ -96,7 +96,8 @@ function databaseUrl() {
 function serverConfig() {
   if (lstatSync(file, { throwIfNoEntry: false })) return readConfig({ allowPending: true });
   const remnants = readdirSync(dir).some(name => name.startsWith('config.json') || name.endsWith('.key')
-    || /^(?:growth|postbox)\.sqlite(?:$|-)/.test(name) || name === 'provider-tokens' || name.startsWith('setup-code') || name === 'postgres.enabled');
+    || /^(?:growth|postbox)\.sqlite(?:$|-)/.test(name) || name === 'provider-tokens' || name.startsWith('inference.json')
+    || name.startsWith('setup-code') || name === 'postgres.enabled');
   if (remnants) throw new Error('Cannot set up Postbox because existing configuration or database files were found.');
   const config = newInstance([]);
   writePrivate(file, JSON.stringify(config, null, 2) + '\n');
@@ -124,7 +125,7 @@ async function serve() {
     const admin = createAdmin({ dir, config });
     try {
       app = await createApp({
-        dbPath, databaseUrl: url, requireExisting: !!marked, config, admin,
+        dbPath, databaseUrl: url, requireExisting: !!marked, config, admin, dataDir: dir,
         onDisconnect() {
           // The session lock is gone. A fresh process must reconcile any in-flight drafts.
           console.error('PostgreSQL session lost. Restart Postbox to recover.');

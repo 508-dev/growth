@@ -6,7 +6,7 @@ Postbox can publish directly to six networks. Each installation uses its own pro
 
 ## Connect a profile
 
-1. In **Channels → Add provider account**, choose the network marked **direct**. Give the profile a local ID such as `coast` and a recognizable name. The [last field](images/direct-account.png) identifies the actual remote account. Find it in the table below.
+1. In **Channels → Add provider account**, choose the network marked **direct**. Give the profile a recognizable name. Postbox suggests a local ID, which you can change under **Advanced server settings**. The [last field](images/direct-account.png) identifies the actual remote account. Find it in the table below.
 2. Save the account, then choose **Set token** to enter a provider access token or Bluesky app password. Use HTTPS or loopback. Use a credential issued to your account by your own app. Keep application secrets and account passwords out of Postbox.
 3. Choose **Discover targets**. Confirm the returned identity. A mismatch or expired token stops discovery. Check the account ID and permissions at the provider before trying again.
 4. Choose [**Add destination**](images/direct-destination.png), select the brand and network, then choose the account and its verified target. Give the destination a unique name. A direct target can belong to only one active destination per installation.
@@ -35,11 +35,11 @@ The owner can save a token file under the private data directory or set the envi
 
 ## Review and publish
 
-For [Instagram](images/direct-instagram.png), use a stable, publicly accessible JPEG. The browser displays the URL as text. Meta fetches the file when publishing. Everyone with access to this draft can read the URL. Avoid private links or credentials in it. Review the actual image separately and use immutable URLs because changing the content behind a URL cannot be detected by Postbox.
+For [Instagram](images/direct-instagram.png), use a stable, publicly accessible JPEG. Choose **Open image** to review the file on its host. Postbox does not load remote images automatically. Meta fetches the file when publishing. Everyone with access to this draft can read the URL. Avoid private links or credentials in it. Review the actual image separately and use immutable URLs because changing the content behind a URL cannot be detected by Postbox.
 
-Approve the draft. You can publish it now or schedule a reminder. A scheduled draft becomes eligible when due. The owner must still [confirm the brand, profile and copy](images/direct-confirm.png), check the box and press **Publish now**. Treat every post as public. No background worker posts on your behalf. Editing the copy or image clears approval and scheduling.
+Approve the draft. You can publish it now or schedule a reminder. A scheduled draft becomes eligible when due. The owner must still [confirm the brand, profile and copy](images/direct-confirm.png), check the box and press **Publish publicly now**. Treat every post as public. No background worker posts on your behalf. Editing the copy or image clears approval and scheduling.
 
-- **Published** records the [remote identifier](images/direct-published.png) returned by the provider. A manually confirmed post may have no identifier.
+- **Published** records the [remote identifier](images/direct-published.png) returned by the provider. A Bluesky post with a recognized record URI also has a **View post** link. A manually confirmed post may have no identifier.
 - **Rejected** returns to the prior approval or schedule. Check the credential, identity, provider limits and content before another attempt.
 - **Public post unconfirmed** means the write may have succeeded. Check the exact profile on the network, including recent posts, before [recording the outcome](images/direct-resolve.png). If the post is missing but processing may still be underway, leave it unresolved. Confirming absence permits a new attempt. Postbox never retries by itself.
 
