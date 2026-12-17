@@ -39,7 +39,7 @@ const labels = {
 };
 
 const historyLabels = {
-  publish: 'Requested public post', published: 'Published publicly', publish_success: 'Published publicly',
+  publish: 'Requested public post', published: 'Published', publish_success: 'Published',
   publish_rejected: 'Provider rejected public post', publish_uncertain: 'Public post outcome unconfirmed',
   publish_resolve_found: 'Confirmed public post', publish_resolve_absent: 'Confirmed public post absent',
   create: 'Created draft', edit: 'Edited copy', submit: 'Submitted for review',
@@ -605,10 +605,11 @@ function renderDraftContext(id) {
   if (overLimit) target.append(node('p', direct ? 'Shorten the copy before approval or publishing.' :
     'Shorten the copy before approval or handoff.', 'subtle'));
   if (needsImage) target.append(node('p', 'Add a public HTTPS JPEG image URL before approving this Instagram draft.', 'subtle'));
-  if (direct && ['draft', 'review', 'approved', 'scheduled'].includes(draft.status) &&
+  const ownerDirect = direct && state.user.role === 'owner';
+  if (ownerDirect && ['draft', 'review', 'approved', 'scheduled'].includes(draft.status) &&
       !destination.archived && !destination.canPublish) {
     target.append(node('p', 'Direct publishing is unavailable. Check that POSTBOX_ENABLE_PUBLISH=1 and that the connected account has a valid token and verified target.', 'subtle'));
-  } else if (direct && draft.status === 'scheduled' && !draft.due) {
+  } else if (ownerDirect && draft.status === 'scheduled' && !draft.due) {
     target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
   }
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
@@ -629,7 +630,7 @@ function renderDraftContext(id) {
   }));
   for (const action of draft.allowedActions) {
     if (action === 'publish' && !(draft.status === 'approved' || (draft.status === 'scheduled' && draft.due))) continue;
-    const name = action === 'resolve' && direct ? 'Resolve public post' : action === 'schedule' && draft.status === 'scheduled' ? 'Reschedule' : labels[action];
+    const name = action === 'resolve' && draft.status === 'publish_uncertain' ? 'Resolve public post' : action === 'schedule' && draft.status === 'scheduled' ? 'Reschedule' : labels[action];
     if (!name) continue;
     const control = button(name, () => showAction(draft, action, name));
     control.dataset.action = action;
