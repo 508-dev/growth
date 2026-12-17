@@ -61,14 +61,14 @@ test('persists private profiles and returns only public fields', t => {
 test('pins providers and allows only exact, well-formed custom gateways', async t => {
   const { inference } = setup(t);
   const rejected = [
-    gateway + '/', gateway + '?', gateway + '#', 'http://@gateway.test/v1',
-    'http://user:pass@gateway.test/v1', 'http://gateway.test/a/../v1',
+    gateway + '//', gateway + '?', gateway + '#', 'http://@gateway.test/v1',
+    'http://user:pass@gateway.test/v1', 'http://gateway.test/a/../v1/',
     'http://gateway.test/a/%2e%2e/v1', 'http://gateway.test/a/%252e%252e/v1',
     'http://gateway.test/a%2F..%2Fv1', 'http://gateway.test\\v1', 'ftp://gateway.test/v1',
   ];
-  process.env.POSTBOX_INFERENCE_GATEWAYS = [gateway, ...rejected, gateway].join(', ');
+  process.env.POSTBOX_INFERENCE_GATEWAYS = [gateway + '/', ...rejected, gateway].join(', ');
   assert.deepEqual(inference.info().gateways, [gateway]);
-  for (const baseUrl of [...rejected, 'http://gateway.test:8080/other/v1']) {
+  for (const baseUrl of [...rejected, gateway + '/', 'http://gateway.test:8080/other/v1']) {
     assert.throws(() => inference.save({ ...compatible, baseUrl }), { status: 400 });
   }
   assert.throws(() => inference.save({ ...openai, baseUrl: gateway }), { status: 400 });
@@ -85,20 +85,56 @@ test('validates requests before provider calls', async t => {
   for (const change of [
     { provider: 'unsupported' }, { name: 'x'.repeat(81) }, { textModel: 'x'.repeat(161) },
     { textModel: '' }, { textModel: null }, { apiKey: '' }, { apiKey: 'bad\nkey' },
-    { provider: 'anthropic', imageModel: 'fixture-image' },
+    { provider: 'anthropic', imageModel: 'fixture-image' }, { explicitBase64: true }, { explicitBase64: false },
   ]) {
     assert.throws(() => inference.save({ ...openai, ...change }), { status: 400 });
   }
-  const [{ id }] = inference.save(openai).profiles;
+  const [{ id }] = inference.save({ ...openai, imageModel: 'fixture-image' }).profiles;
   const request = { id, kind: 'text', prompt: 'Draft a caption' };
   for (const change of [
-    { id: 'bad' }, { kind: 'bad' }, { kind: 'image' }, { prompt: '' }, { prompt: 'x'.repeat(4001) },
-    { text: 'x'.repeat(8001) }, { image: null }, { image: 'https://image.test/fixture.png' },
-    { image: 'data:image/png;base64,YWJj' }, { image: 'data:image/jpeg;base64,' + png },
-    { image: image + 'A'.repeat(8 * 1024 * 1024) },
+    { id: 'bad' }, { kind: 'bad' }, { prompt: '' }, { prompt: 'x'.repeat(4001) },
+    { text: 'x'.repeat(8001) }, { image },
   ]) {
     await assert.rejects(inference.generate({ ...request, ...change }), { status: 400 });
   }
+  for (const badImage of [
+    null, 'https://image.test/fixture.png', 'data:image/png;base64,YWJj',
+    'data:image/jpeg;base64,' + png, image + 'A'.repeat(8 * 1024 * 1024),
+  ]) {
+    await assert.rejects(inference.generate({ ...request, kind: 'image', image: badImage }), { status: 400 });
+  }
+});
+
+test('opts custom gateways into explicit base64 and clears a key with an empty string', async t => {
+  const requests = [];
+  const { create, inference } = setup(t, async (url, options) => {
+    requests.push({ url: String(url), authorization: options.headers.Authorization, body: JSON.parse(options.body) });
+    return Response.json({ data: [{ b64_json: png }] });
+  });
+  process.env.POSTBOX_INFERENCE_GATEWAYS = gateway + '/';
+  const profile = { ...compatible, imageModel: 'arbitrary-image-alias' };
+  for (const explicitBase64 of [null, 'true', 1]) {
+    assert.throws(() => inference.save({ ...profile, explicitBase64 }), { status: 400 });
+  }
+  const [{ id }] = inference.save({ ...profile, apiKey }).profiles;
+  assert.equal(Object.hasOwn(inference.info().profiles[0], 'explicitBase64'), false);
+  const request = { id, kind: 'image', prompt: 'Draw a house' };
+  assert.deepEqual(await inference.generate(request), { image });
+  assert.equal(requests[0].url, gateway + '/images/generations');
+  assert.equal(requests[0].authorization, 'Bearer ' + apiKey);
+  assert.equal(Object.hasOwn(requests[0].body, 'response_format'), false);
+
+  inference.save({ ...profile, id, explicitBase64: true, apiKey: '' });
+  const reopened = create();
+  assert.equal(reopened.info().profiles[0].explicitBase64, true);
+  assert.deepEqual(await reopened.generate(request), { image });
+  assert.equal(requests[1].authorization, undefined);
+  assert.equal(requests[1].body.response_format, 'b64_json');
+
+  const updated = reopened.save({ ...profile, id, explicitBase64: false });
+  assert.equal(Object.hasOwn(updated.profiles[0], 'explicitBase64'), false);
+  assert.deepEqual(await reopened.generate(request), { image });
+  assert.equal(Object.hasOwn(requests[2].body, 'response_format'), false);
 });
 
 test('generates against the configured gateway path and rejects concurrent generation', async t => {
@@ -113,7 +149,7 @@ test('generates against the configured gateway path and rejects concurrent gener
   });
   process.env.POSTBOX_INFERENCE_GATEWAYS = gateway;
   const [{ id }] = inference.save(compatible).profiles;
-  const request = { id, kind: 'text', prompt: 'Draft a caption', text: 'A sunny morning', image };
+  const request = { id, kind: 'text', prompt: 'Draft a caption', text: 'A sunny morning' };
   const pending = inference.generate(request);
   try {
     await assert.rejects(inference.generate(request), { status: 409 });

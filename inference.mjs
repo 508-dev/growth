@@ -29,7 +29,10 @@ function validGateway(value) {
 }
 
 function trustedGateways() {
-  return [...new Set((process.env.POSTBOX_INFERENCE_GATEWAYS ?? '').split(',').map(url => url.trim()).filter(validGateway))];
+  const urls = (process.env.POSTBOX_INFERENCE_GATEWAYS ?? '').split(',')
+    .map(url => url.trim().replace(/\/$/, ''))
+    .filter(validGateway);
+  return [...new Set(urls)];
 }
 
 export function createInference({ dir, HttpError, fetchImpl = globalThis.fetch }) {
@@ -88,14 +91,16 @@ export function createInference({ dir, HttpError, fetchImpl = globalThis.fetch }
 
   function info(profiles = read()) {
     return {
-      profiles: profiles.map(({ id, name, provider, baseUrl, textModel, imageModel }) =>
-        ({ id, name, provider, baseUrl, textModel, imageModel })),
+      profiles: profiles.map(({ id, name, provider, baseUrl, textModel, imageModel, explicitBase64 }) => ({
+        id, name, provider, baseUrl, textModel, imageModel,
+        ...(custom.has(provider) && explicitBase64 === true ? { explicitBase64: true } : {}),
+      })),
       gateways: trustedGateways(),
     };
   }
 
   function save(input) {
-    const { id, name, provider, baseUrl, textModel = '', imageModel = '', apiKey } = inputObject(input);
+    const { id, name, provider, baseUrl, textModel = '', imageModel = '', apiKey, explicitBase64 } = inputObject(input);
     const profiles = read();
     const previous = id === undefined ? undefined : find(profiles, id);
     if (previous && (provider !== previous.provider || (baseUrl !== undefined && baseUrl !== previous.baseUrl))) {
@@ -107,11 +112,17 @@ export function createInference({ dir, HttpError, fetchImpl = globalThis.fetch }
     const image = string(imageModel, 'image model', 160, { singleLine: true });
     if (provider === 'anthropic' && image) invalid('Anthropic profiles support text generation only.');
     if (!text && !image) invalid('Choose at least one inference model.');
+    if (explicitBase64 !== undefined && (typeof explicitBase64 !== 'boolean' || !custom.has(provider))) {
+      invalid('Explicit base64 must be a boolean and is only available for custom gateways.');
+    }
 
     const key = apiKey === undefined ? previous?.apiKey ?? '' : string(apiKey, 'API key', 4096, { singleLine: true });
     if (/[^\x20-\x7e]/u.test(key) || (builtins.has(provider) && !key)) invalid('Invalid API key.');
 
-    const profile = { id: previous?.id ?? randomUUID(), name: title, provider, baseUrl: url, textModel: text, imageModel: image, apiKey: key };
+    const profile = {
+      id: previous?.id ?? randomUUID(), name: title, provider, baseUrl: url, textModel: text, imageModel: image, apiKey: key,
+      ...(explicitBase64 === true ? { explicitBase64: true } : {}),
+    };
     return write(previous ? profiles.map(item => item.id === id ? profile : item) : [...profiles, profile]);
   }
 
@@ -127,6 +138,7 @@ export function createInference({ dir, HttpError, fetchImpl = globalThis.fetch }
     if (kind !== 'text' && kind !== 'image') invalid('Invalid inference kind.');
     string(prompt, 'prompt', 4000, { required: true });
     if (text !== undefined) string(text, 'context text', 8000);
+    if (kind === 'text' && image !== undefined) invalid('Images are only accepted for image generation.');
     if (image !== undefined && !validateImage(image)) invalid('Invalid inference image.');
 
     const profile = find(read(), id);
@@ -139,7 +151,10 @@ export function createInference({ dir, HttpError, fetchImpl = globalThis.fetch }
 
     generating = true;
     try {
-      const result = await runInference({ provider, baseUrl, apiKey, kind, model, prompt, text, image, fetchImpl });
+      const explicitBase64 = custom.has(provider) && profile.explicitBase64 === true;
+      const result = await runInference({
+        provider, baseUrl, apiKey, kind, model, prompt, text, image, explicitBase64, fetchImpl,
+      });
       if (kind === 'image' && validateImage(result?.image)) return { image: result.image };
       if (kind === 'text' && typeof result?.text === 'string' && result.text.trim()
         && (!apiKey || !result.text.includes(apiKey))) return { text: result.text };
