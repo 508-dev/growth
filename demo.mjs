@@ -2,10 +2,10 @@ import { once } from 'node:events';
 import { createApp } from './server.mjs';
 
 // Drive the real HTTP workflow with an earlier clock so the desk starts with a due reminder.
-export async function seedDemo({ dbPath, config, token, now = new Date() }) {
+export async function seedDemo({ dbPath, databaseUrl, config, token, now = new Date() }) {
   const hour = 3_600_000;
   const time = offset => new Date(now.getTime() + offset * hour);
-  const app = createApp({ dbPath, config, clock: () => time(-2) });
+  const app = await createApp({ dbPath, databaseUrl, config, clock: () => time(-2) });
   try {
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
@@ -47,6 +47,6 @@ export async function seedDemo({ dbPath, config, token, now = new Date() }) {
     await variant(fare, 'threads', 'Northbay for $84 round trip. Check the midweek ferry while the low fares last.', -1);
   } finally {
     await new Promise(resolve => app.server.close(resolve));
-    app.close();
+    await app.close();
   }
 }

@@ -32,9 +32,9 @@ function trimUrlEnd(candidate) {
 
 // https://developers.buffer.com/guides/character-limits.html
 // Use the URL parser for validation and the typed text for length, including Unicode hostnames.
-export function measureText(text, { network, unit }) {
+export function measureText(text, { network, unit, provider }) {
   const bytes = countText(text, 'bytes');
-  if (network !== 'linkedin' && network !== 'bluesky') {
+  if (provider === network || (network !== 'linkedin' && network !== 'bluesky')) {
     return { count: unit === 'bytes' ? bytes : countText(text, unit), bytes, links: 0 };
   }
 

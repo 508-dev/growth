@@ -26,12 +26,12 @@ test('the demo and a scoped collaborator survive a database reopen', async t => 
   assert.ok(!read('config.json').includes(read('owner.key')));
   assert.ok(statSync(join(data, 'postbox.sqlite')).isFile());
   assert.throws(() => statSync(join(data, 'growth.sqlite')), { code: 'ENOENT' });
-  const app = createApp({ dbPath: join(data, 'postbox.sqlite'), config });
+  const app = await createApp({ dbPath: join(data, 'postbox.sqlite'), config });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
   t.after(async () => {
     await new Promise(resolve => app.server.close(resolve));
-    app.close();
+    await app.close();
   });
   const state = async name => {
     const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/v1/state`, {
@@ -195,4 +195,74 @@ test('uses POSTBOX_DATA first and reopens a seeded legacy database via GROWTH_DA
   assert.throws(() => run({ POSTBOX_DATA: legacy }, 'serve'), /Both growth\.sqlite and postbox\.sqlite exist/);
   assert.ok(statSync(join(legacy, 'growth.sqlite')).isFile());
   assert.equal(readFileSync(conflicting, 'utf8'), 'fixture');
+});
+
+test('PostgreSQL startup fails closed without required settings or an explicit SQLite import', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-db-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  const run = (env, ...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
+    env: { POSTBOX_DATA: data, ...env }, stdio: 'pipe', timeout: 10_000,
+  });
+  assert.throws(() => run({ POSTBOX_REQUIRE_POSTGRES: '1' }, 'serve'), /requires PostgreSQL connection settings/);
+  assert.throws(() => statSync(data), { code: 'ENOENT' });
+  run({}, 'init', 'press', 'Small Press', 'UTC');
+  const legacy = join(data, 'growth.sqlite');
+  writeFileSync(legacy, '');
+  assert.throws(() => run({ DATABASE_URL: 'invalid' }, 'serve'), /Run migrate-postgres/);
+  assert.throws(() => run({ DATABASE_URL: 'invalid' }, 'migrate-postgres'), /SQLite source is missing the Postbox schema/);
+  assert.throws(() => statSync(join(data, 'postgres.enabled')), { code: 'ENOENT' });
+  assert.throws(() => statSync(join(data, 'postbox.sqlite')), { code: 'ENOENT' });
+  writeFileSync(join(data, 'postgres.enabled'), 'postgresql\n');
+  assert.throws(() => run({}, 'serve'), /requires its PostgreSQL connection settings/);
+});
+
+test('blank serve is claimed in place while offline config writes remain locked', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-claim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  const env = { POSTBOX_DATA: data, PORT: '0' };
+  const child = spawn(process.execPath, ['cli.mjs', 'serve'], { env });
+  const run = (...args) => execFileSync(process.execPath, ['cli.mjs', ...args], {
+    env, stdio: 'pipe', timeout: 10_000,
+  });
+
+  try {
+    const startup = AbortSignal.timeout(30_000);
+    const [output] = await Promise.race([
+      once(child.stdout, 'data', { signal: startup }),
+      once(child, 'exit', { signal: startup }).then(([code]) => {
+        throw new Error('Server stopped before listening, exit code ' + code);
+      }),
+    ]);
+    const address = /Postbox is listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output.toString())?.[1];
+    assert.ok(address);
+    const api = (path, options) => fetch(address + '/api/v1/' + path, options);
+    const config = join(data, 'config.json');
+    const pendingId = JSON.parse(readFileSync(config, 'utf8')).instanceId;
+    assert.deepEqual(await (await api('setup/status')).json(), { required: true });
+    assert.equal((await api('state')).status, 403);
+    const code = run('setup-code').toString().trim();
+    const claim = () => api('setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, id: 'press', name: 'Small Press', timezone: 'UTC' }),
+    });
+    const response = await claim();
+    assert.equal(response.status, 200);
+    const { token } = await response.json();
+    assert.equal((await claim()).status, 409);
+    const state = await api('state', { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(state.status, 200);
+    assert.equal((await state.json()).instanceId, pendingId);
+    assert.throws(() => run('add', 'writer', 'editor', 'press'), /Cannot lock data directory/);
+    assert.throws(() => run('setup-code'), /already set up/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill();
+      await exit;
+    }
+  }
+  run('add', 'writer', 'editor', 'press');
 });

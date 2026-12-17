@@ -10,6 +10,7 @@ export const networks = [
   { id: 'reddit', name: 'Reddit', limit: null, unit: 'characters', buffer: false },
   { id: 'email', name: 'Email', limit: null, unit: 'characters', buffer: false },
   { id: 'bluesky', name: 'Bluesky', limit: 300, unit: 'graphemes', buffer: true, maxBytes: 3000 },
+  { id: 'mastodon', name: 'Mastodon', limit: 500, unit: 'characters', buffer: false },
   { id: 'custom', name: 'Custom', limit: null, unit: 'characters', buffer: false },
 ];
 
