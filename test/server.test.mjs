@@ -506,6 +506,19 @@ test('publishes a due native draft only after explicit owner confirmation and re
   const target = { id: '12345', name: 'Fictional profile', network: 'instagram' };
   const entered = Promise.withResolvers();
   const complete = Promise.withResolvers();
+  const uncertainMessage = 'Meta did not confirm publication. Check the destination before trying again.';
+  const rejectedMessage = 'Meta did not accept the publish request. Check the account, permissions and post.';
+  const rejectedFallback = 'The provider rejected the post. Check the channel settings and draft.';
+  const uncertainFallback = 'The provider did not confirm publication. Check the account before retrying.';
+  const outcomes = [
+    { status: 'rejected', message: rejectedMessage },
+    { status: 'rejected', message: uncertainMessage },
+    { status: 'rejected', message: 'Raw error with fixture-native-token' },
+    { status: 'rejected', message: { detail: rejectedMessage } },
+    { status: 'rejected' },
+    { status: 'unknown', message: uncertainMessage },
+    { status: 'success', id: 'fixture-post-id' },
+  ];
   let calls = 0;
   const { api, idea, act, setTime, dbPath } = await fixture(t, undefined, async () => [target], {
     publish: async request => {
@@ -514,7 +527,7 @@ test('publishes a due native draft only after explicit owner confirmation and re
         entered.resolve(request);
         return complete.promise;
       }
-      return { status: 'success', id: 'fixture-post-id' };
+      return outcomes.shift();
     },
   });
 
@@ -568,7 +581,8 @@ test('publishes a due native draft only after explicit owner confirmation and re
   process.env.POSTBOX_ENABLE_PUBLISH = '1';
   assert.equal(calls, 0);
 
-  const pending = act(slot, 'publish', { confirm: true });
+  const publishDraft = draft => api(`drafts/${draft.id}/publish`, { body: { version: draft.version, confirm: true } });
+  const pending = publishDraft(slot);
   try {
     const request = await Promise.race([entered.promise, pending]);
     assert.equal(request.imageUrl, replacementUrl);
@@ -600,21 +614,33 @@ test('publishes a due native draft only after explicit owner confirmation and re
       await recovered.close();
     }
   } finally {
-    complete.resolve({ status: 'uncertain' });
+    complete.resolve({ status: 'uncertain', message: uncertainMessage });
     await pending;
   }
 
-  const uncertain = await pending;
+  const { draft: uncertain, message } = await pending;
+  assert.equal(message, uncertainMessage);
   assert.equal(uncertain.status, 'publish_uncertain');
   assert.equal((await api('summary')).brands[0].uncertain, 1);
   const restored = await act(uncertain, 'resolve', { found: false });
   assert.equal(restored.status, 'scheduled');
-  const published = await act(restored, 'publish', { confirm: true });
+  let retry = restored;
+  for (const expected of [rejectedMessage, rejectedFallback, rejectedFallback, rejectedFallback, rejectedFallback]) {
+    const response = await publishDraft(retry);
+    assert.equal(response.message, expected);
+    assert.equal(response.draft.status, 'scheduled');
+    retry = response.draft;
+  }
+  const unknown = await publishDraft(retry);
+  assert.equal(unknown.message, uncertainFallback);
+  assert.equal(unknown.draft.status, 'publish_uncertain');
+  retry = await act(unknown.draft, 'resolve', { found: false });
+  const published = await act(retry, 'publish', { confirm: true });
   assert.equal(published.status, 'published');
   assert.equal(published.postId, 'fixture-post-id');
   assert.equal(published.bufferId, null);
   assert.deepEqual(published.allowedActions, []);
   assert.equal((await api('summary')).brands[0].uncertain, 0);
   assert.equal((await api('state')).activity[0].action, 'published');
-  assert.equal(calls, 2);
+  assert.equal(calls, 8);
 });

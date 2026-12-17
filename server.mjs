@@ -10,6 +10,18 @@ import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
+const nativeOutcomeMessages = new Map([
+  ['rejected', new Set([
+    'Check publishing settings and verify the destination again.',
+    'Shorten the post before publishing.',
+    'The post was rejected.',
+    'Meta did not accept the publish request. Check the account, permissions and post.',
+  ])],
+  ['uncertain', new Set([
+    'The provider may have received the post.',
+    'Meta did not confirm publication. Check the destination before trying again.',
+  ])],
+]);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
@@ -408,9 +420,12 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         }
         row.status = rejected ? beforeDelivery(row) : 'publish_uncertain';
         const saved = await save(row, user, now(), rejected ? 'publish_rejected' : 'publish_uncertain');
-        return { ...saved, message: rejected
+        const message = outcome?.message;
+        const fallback = rejected
           ? 'The provider rejected the post. Check the channel settings and draft.'
-          : 'The provider did not confirm publication. Check the account before retrying.' };
+          : 'The provider did not confirm publication. Check the account before retrying.';
+        return { ...saved, message: nativeOutcomeMessages.get(outcome?.status)?.has(message)
+          && !message.includes(delivery.token) ? message : fallback };
       }
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';
