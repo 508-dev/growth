@@ -1,4 +1,4 @@
-import { isIP } from 'node:net';
+import { rejected as rejection, uncertain as ambiguity, validInstagramImage } from './native-policy.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const networks = new Map([
@@ -6,8 +6,8 @@ const networks = new Map([
   ['threads', { base: 'https://graph.threads.com/v1.0/', fields: 'id,username', label: 'Threads' }],
   ['instagram', { base: 'https://graph.instagram.com/v26.0/', fields: 'user_id,username', label: 'Instagram' }],
 ]);
-const rejected = { status: 'rejected', message: 'Meta did not accept the publish request. Check the account, permissions and post.' };
-const uncertain = { status: 'uncertain', message: 'Meta did not confirm publication. Check the destination before trying again.' };
+const rejected = { status: 'rejected', message: rejection.meta };
+const uncertain = { status: 'uncertain', message: ambiguity.meta };
 const maxResponseBytes = 64 * 1024;
 const numericId = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value);
 
@@ -112,24 +112,12 @@ async function prepareContainer(account, text, imageUrl) {
   throw new Error();
 }
 
-function verifyImage(imageUrl) {
-  if (typeof imageUrl !== 'string' || imageUrl.length > 2048 || imageUrl.includes('\0')) throw new Error();
-  const text = imageUrl;
-  const url = /^https:\/\/[^/]/i.test(text) && !/[\s\\]/u.test(text) ? URL.parse(text) : null;
-  const host = url?.hostname.replace(/\.$/, '');
-  if (!url || url.username || url.password || text.includes('#') || text.split('/')[2].includes('@') ||
-      !host.includes('.') || isIP(host) || /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/.test(host) ||
-      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
-    throw new Error();
-  }
-}
-
 export async function publishMeta({ provider, remoteId, token, targetId, text, imageUrl, fetchImpl = globalThis.fetch }) {
   let account, path, form;
   try {
     account = connection(provider, remoteId, token, fetchImpl);
     if (remoteId !== targetId || typeof text !== 'string' || !text.trim()) throw new Error();
-    if (provider === 'instagram') verifyImage(imageUrl);
+    if (provider === 'instagram' && !validInstagramImage(imageUrl)) throw new Error();
     await identity(account);
     if (provider === 'facebook_page') {
       path = remoteId + '/feed';

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { isIP } from 'node:net';
+import { publishMessage, validInstagramImage } from './native-policy.mjs';
 import { isNative, publishNative } from './native.mjs';
 import { openDatabase } from './database.mjs';
 import { readFederation } from './federation.mjs';
@@ -10,18 +10,6 @@ import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
-const nativeOutcomeMessages = new Map([
-  ['rejected', new Set([
-    'Check publishing settings and verify the destination again.',
-    'Shorten the post before publishing.',
-    'The post was rejected.',
-    'Meta did not accept the publish request. Check the account, permissions and post.',
-  ])],
-  ['uncertain', new Set([
-    'The provider may have received the post.',
-    'Meta did not confirm publication. Check the destination before trying again.',
-  ])],
-]);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
@@ -122,12 +110,8 @@ function validateImageUrl(channel, value, required = false) {
   }
   if (!instagram) invalid('Image URLs are available only for direct Instagram drafts.');
   const text = string(value, 'imageUrl', 2048);
-  const url = /^https:\/\/[^/]/i.test(text) && !/[\s\\]/u.test(text) ? URL.parse(text) : null;
-  const host = url?.hostname.replace(/\.$/, '');
-  if (!url || url.username || url.password || text.includes('#') || text.split('/')[2].includes('@') ||
-      !host.includes('.') || isIP(host) || /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/.test(host) ||
-      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
-    invalid('Provide an HTTPS image URL with a public hostname.');
+  if (!validInstagramImage(text)) {
+    invalid('Provide an HTTPS image URL with a public hostname and no fragment.');
   }
   return text;
 }
@@ -420,12 +404,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         }
         row.status = rejected ? beforeDelivery(row) : 'publish_uncertain';
         const saved = await save(row, user, now(), rejected ? 'publish_rejected' : 'publish_uncertain');
-        const message = outcome?.message;
-        const fallback = rejected
-          ? 'The provider rejected the post. Check the channel settings and draft.'
-          : 'The provider did not confirm publication. Check the account before retrying.';
-        return { ...saved, message: nativeOutcomeMessages.get(outcome?.status)?.has(message)
-          && !message.includes(delivery.token) ? message : fallback };
+        return { ...saved, message: publishMessage(outcome, delivery.token) };
       }
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';

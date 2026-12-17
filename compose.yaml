@@ -16,6 +16,8 @@ services:
       PGUSER: postbox
       POSTBOX_DB_PASSWORD_FILE: /run/postbox/password
       POSTBOX_PEERS_FILE: ${POSTBOX_PEERS_FILE:-}
+      POSTBOX_ENABLE_PUBLISH: ${POSTBOX_ENABLE_PUBLISH:-0}
+      POSTBOX_MASTODON_HOSTS: ${POSTBOX_MASTODON_HOSTS:-}
     ports:
       - "127.0.0.1:${POSTBOX_PORT:-3080}:3080"
     volumes:

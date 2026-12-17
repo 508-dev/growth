@@ -9,23 +9,25 @@ import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
 import { createAdmin } from '../admin.mjs';
+import { discoverNative, publishNative } from '../native.mjs';
 
 let fixtureNumber = 0;
 
-async function desk(t, { sendBuffer, discover, separate = false, timers = false } = {}) {
+async function desk(t, { sendBuffer, discover, publish, separate = false, timers = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
   const config = newInstance(structuredClone(demoBrands));
   if (separate) config.brands[0].overview = false;
   if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
   const token = provision(config, 'owner', 'owner', []);
   const reader = provision(config, 'peer', 'reader', ['tide']);
+  const editor = provision(config, 'robin', 'editor', ['tide']);
   const dbPath = join(dir, 'test.sqlite');
   const databaseUrl = process.env.POSTBOX_BROWSER_CLUSTER
     ? new URL('/browser_' + ++fixtureNumber, process.env.POSTBOX_BROWSER_CLUSTER).href : undefined;
   const now = new Date('2030-06-03T17:00:00Z');
   await seedDemo({ config, dbPath, databaseUrl, token, now });
   const admin = createAdmin({ dir, config });
-  const app = await createApp({ config, admin, dbPath, databaseUrl, sendBuffer, discover, clock: () => now });
+  const app = await createApp({ config, admin, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
   let browser;
   t.after(async () => {
     await browser?.close();
@@ -60,7 +62,7 @@ async function desk(t, { sendBuffer, discover, separate = false, timers = false 
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
   t.after(() => assert.deepEqual(errors, []));
-  return { page, now, capture, token, reader, dir };
+  return { page, now, capture, token, reader, editor, dir };
 }
 
 test('owner sees only the remote brands permitted by the peer reader', async t => {
@@ -373,4 +375,168 @@ test('a focused queue card survives the reminder refresh as priorities change', 
   assert.equal(await focused.getAttribute('data-focus-key'), key);
   assert.match(await focused.innerText(), /Expired/);
   await capture('reminders');
+});
+
+test('owner verifies six direct destinations and confirms posts through mocked provider APIs', { timeout: 90000 }, async t => {
+  for (const [key, value] of Object.entries({ POSTBOX_ENABLE_PUBLISH: '1', POSTBOX_MASTODON_HOSTS: 'social.example' })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const did = 'did:plc:harbour';
+  const providers = [
+    ['instagram', '101', 'Harbour photos'],
+    ['threads', '102', 'Trip notes'],
+    ['facebook_page', '103', 'Tide Atlas Page'],
+    ['linkedin', 'author-1', 'Studio lead'],
+    ['bluesky', 'ferry.example', 'Ferry watch'],
+    ['mastodon', '104@social.example', 'Coastal news'],
+  ];
+  const writes = [];
+  const jpeg = 'https://images.example/pier-at-sunset.jpg';
+  const discovery = {
+    instagram: { user_id: '101', username: 'tideatlas' },
+    facebook_page: { id: '103', category: 'Travel', name: 'Tide Atlas' },
+    threads: { id: '102', username: 'tideatlas' },
+    linkedin: { sub: 'author-1', name: 'Robin West' },
+    bluesky: { did, handle: 'ferry.example', accessJwt: 'mock-session' },
+    mastodon: { id: '104', display_name: 'Coastal news' },
+  };
+  // Exercise the shipping adapters with only the HTTP transport replaced.
+  const transport = provider => async (input, init) => {
+    const path = new URL(input).pathname;
+    if (/\/(me|userinfo|verify_credentials|com.atproto.server.createSession)$/.test(path)) {
+      return Response.json(discovery[provider]);
+    }
+    if (/\/(media|threads)$/.test(path)) {
+      if (provider === 'instagram') assert.equal(init.body.get('image_url'), jpeg);
+      return Response.json({ id: '501' });
+    }
+    if (path.endsWith('/501')) return Response.json({ id: '501', status: 'FINISHED', status_code: 'FINISHED' });
+    writes.push(provider);
+    if (provider === 'linkedin') return new Response(null, { status: 201, headers: { 'x-restli-id': 'urn:li:share:855' } });
+    if (provider === 'bluesky') return Response.json({ uri: 'at://' + did + '/app.bsky.feed.post/abc' });
+    if (provider === 'threads') return new Response(null, { status: 503 });
+    return Response.json({ id: provider === 'facebook_page' ? '103_855' : '855' });
+  };
+  const { page, capture, editor } = await desk(t, {
+    discover: input => discoverNative({ ...input, fetchImpl: transport(input.provider) }),
+    publish: input => publishNative({ ...input, fetchImpl: transport(input.provider) }),
+  });
+  const externalRequests = [];
+  const origin = new URL(page.url()).origin;
+  await page.route('**/*', route => {
+    if (new URL(route.request().url()).origin === origin) return route.continue();
+    externalRequests.push(route.request().resourceType());
+    return route.abort();
+  });
+  const confirm = () => page.click('#drawer-form button.primary');
+  const act = async action => {
+    await page.click('[data-action="' + action + '"]');
+    await confirm();
+    await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
+  };
+  await page.click('#manage-channels');
+  for (const [provider, remoteId, name] of providers) {
+    const id = 'direct-' + provider.replace('_', '-');
+    await page.click('#add-account');
+    await page.selectOption('#account-provider', provider);
+    await page.fill('#account-id', id);
+    await page.fill('#account-name', name);
+    await page.fill('#account-remote-id', remoteId);
+    if (provider === 'instagram') await capture('direct-account');
+    await confirm();
+    await page.click('[data-account-token="' + id + '"]');
+    await page.fill('#provider-token', 'fictional-' + id);
+    await confirm();
+    await page.getByText('Server token saved.').waitFor();
+    await page.click('[data-discover-account="' + id + '"]');
+    await page.locator('#drawer-object .notice').filter({ hasText: /Discovered|verified/i }).waitFor();
+    await page.click('#add-destination');
+    await page.selectOption('#destination-brand', 'tide');
+    await page.fill('#destination-name', name + ' posts');
+    await page.selectOption('#destination-network', provider);
+    await page.selectOption('#destination-account', id);
+    await page.selectOption('#destination-target', provider === 'bluesky' ? did : remoteId);
+    if (provider === 'bluesky') await capture('direct-destination');
+    await confirm();
+    await page.waitForSelector('#add-destination');
+  }
+  await page.click('#close-drawer');
+  for (const [provider, , name] of providers) {
+    await page.locator('#ideas .card').filter({ hasText: 'Fare alert' }).click();
+    const option = page.locator('#draft-channel option').filter({ hasText: name + ' posts' });
+    await page.selectOption('#draft-channel', await option.getAttribute('value'));
+    assert.match(await page.innerText('#channel-guidance'), /final caption or post text/);
+    await page.fill('#draft-text', 'Sunset on the pier. Catch the last sailing from Northbay this Friday.');
+    if (provider === 'instagram') {
+      await page.fill('#draft-image-url', jpeg);
+      await capture('direct-instagram');
+    }
+    await confirm();
+    await act('submit');
+    await act('approve');
+    await page.click('[data-action="publish"]');
+    await page.waitForSelector('#publish-confirm');
+    assert.ok(!(await page.isChecked('#publish-confirm')));
+    assert.ok(await page.isDisabled('#drawer-form button.primary'));
+    assert.match(await page.innerText('#drawer-form'), /Tide Atlas/);
+    assert.ok((await page.innerText('#drawer-form')).includes(name));
+    assert.ok(!writes.includes(provider));
+    if (provider === 'instagram') {
+      await capture('direct-confirm');
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok(await page.locator('#drawer').evaluate(el => el.scrollWidth <= el.clientWidth));
+      await capture('direct-mobile');
+      await page.setViewportSize({ width: 1440, height: 1024 });
+    }
+    await page.check('#publish-confirm');
+    await confirm();
+    if (provider === 'threads') {
+      await page.click('[data-action="resolve"]');
+      await page.selectOption('#publish-found', 'yes');
+      await capture('direct-resolve');
+      await confirm();
+    } else {
+      await page.getByText(/Published post ID/).waitFor();
+    }
+    await page.locator('#drawer').getByText('Published', { exact: true }).waitFor();
+    if (provider === 'instagram') await capture('direct-published');
+    await page.click('#close-drawer');
+  }
+  assert.deepEqual(writes, providers.map(([id]) => id));
+  await page.click('#new-idea');
+  await page.selectOption('#idea-brand', 'tide');
+  await page.fill('#idea-title', 'Meet the ferry crew');
+  await confirm();
+  const notes = page.locator('#draft-channel option').filter({ hasText: 'Trip notes posts' });
+  await page.selectOption('#draft-channel', await notes.getAttribute('value'));
+  await page.fill('#draft-text', 'Meet the crew behind the first morning sailing.');
+  await confirm();
+  await act('submit');
+  await act('approve');
+  await page.click('[data-action="schedule"]');
+  await page.fill('#scheduled-at', '2030-06-05T12:00');
+  await confirm();
+  await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
+  assert.equal(await page.locator('[data-action="publish"]').count(), 0);
+  await page.click('#close-drawer');
+  await page.click('#sign-out');
+  await page.fill('#token', editor);
+  await page.click('#signin-form button');
+  for (const enabled of ['1', '0']) {
+    process.env.POSTBOX_ENABLE_PUBLISH = enabled;
+    await page.waitForSelector('#queue .card');
+    const loaded = page.waitForResponse(response => response.url().endsWith('/api/v1/state'));
+    await page.click('#refresh');
+    await loaded;
+    await page.locator('#queue .card').filter({ hasText: 'Meet the ferry crew' }).click();
+    assert.doesNotMatch(await page.innerText('#drawer'), /POSTBOX_ENABLE_PUBLISH|Publish becomes available/);
+    assert.equal(await page.locator('[data-action="publish"]').count(), 0);
+    await page.click('#close-drawer');
+  }
+  assert.deepEqual(externalRequests, []);
 });

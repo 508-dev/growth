@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
+import { rejected, uncertain } from './native-policy.mjs';
 
 const DISCOVERY_ERROR = 'Check the configured profile, token, and permissions.';
-const REJECTED = 'The post was rejected. Check the configured profile, token, and publishing permissions.';
-const UNCERTAIN = 'The provider may have received the post. Check the destination for it before retrying.';
 const NUMERIC_ID = /^\d+$/;
 const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const BSKY = 'https://bsky.social/xrpc';
@@ -187,7 +186,7 @@ function writeRequest({ provider, remoteId, token, text, draftId, version }, tar
 }
 
 export async function publishSocial({ fetchImpl = globalThis.fetch, ...input } = {}) {
-  const rejection = { status: 'rejected', message: REJECTED };
+  const rejection = { status: 'rejected', message: rejected.social };
   let write;
   try {
     if (typeof input.text !== 'string' || !input.text.trim() || !input.targetId) return rejection;
@@ -205,6 +204,6 @@ export async function publishSocial({ fetchImpl = globalThis.fetch, ...input } =
       return { status: 'success', id: await write.readId(response, signal) };
     });
   } catch {
-    return { status: 'uncertain', message: UNCERTAIN };
+    return { status: 'uncertain', message: uncertain.social };
   }
 }
