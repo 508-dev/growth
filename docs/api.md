@@ -1,6 +1,6 @@
 # Postbox API v1
 
-Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
+Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum except for assistant generation). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
 
 ## First run and administration
 
@@ -9,6 +9,21 @@ Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objec
 - Owner-only `POST /api/v1/brands` takes `{id,name,timezone,overview}` and returns `{brand}`. Add `edit:true` to update an existing ID. An ID cannot be renamed.
 - Owner-only `POST /api/v1/accounts/{id}/token` takes `{token}` and returns `{ok:true}`. Send a string to replace a token or `null` to clear it. Environment-managed accounts reject changes. Owner state includes `settingsEnabled` and the per-account `tokenSource` (`env`, `file` or `null`).
 - Owner-only `GET /api/v1/federation` returns `{peers}`. Each entry has a configured `name` and either a remote instance summary or an `error`. The server reads destinations from its own settings. No remote actions or credentials are exposed.
+
+## Optional writing and image assistant
+
+Only the owner can use these endpoints. Owner state includes `inference` with the configured `gateways` and a list of `profiles` without API keys. See [provider setup and data sharing](assistant.md).
+
+| POST path under `/api/v1` | JSON body | Result |
+| --- | --- | --- |
+| `inference/save` | `{name,provider,textModel,imageModel,apiKey?,baseUrl?,explicitBase64?,id?}` | Updated `{profiles,gateways}` |
+| `inference/remove` | `{id}` | Updated `{profiles,gateways}` |
+| `inference/generate` | `{id,kind:"text",prompt,text?}` | Suggested `{text}` |
+| `inference/generate` | `{id,kind:"image",prompt,image?}` | Preview `{image}` |
+
+Use `openai`, `openrouter`, `anthropic`, `litellm`, `bifrost` or `compatible`. The last three require an exact configured `baseUrl`. The first three require a key. Omit `id` to create a profile. When editing, supply the profile ID and both desired model fields. A blank model disables that capability. Omit the key to retain it. For custom gateways, an empty key clears the saved credential. Set `explicitBase64:true` when saving a gateway that needs an explicit inline image response format. This defaults to false on each save. Changing provider or endpoint requires a new profile.
+
+Generation accepts 8 MiB plus 64 KiB of JSON, with prompts up to 4,000 characters, optional draft text up to 8,000 and one optional base64 PNG, JPEG or WebP data URL up to 6 MiB decoded. Supply the current text or image to edit it. A successful call never changes a draft. A busy assistant returns 409. Provider errors return 502. Check for possible charges before repeating a request.
 
 ## Accept a fare event
 

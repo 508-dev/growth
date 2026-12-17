@@ -19,9 +19,9 @@ The default browser address is local to the Docker host. For a remote machine, u
 | --- | --- |
 | `database` | PostgreSQL 17 cluster and administrator credential |
 | `connection` | Generated password for the limited Postbox database role |
-| `config` | Instance ID, brands, user key hashes, provider token files and storage marker |
+| `config` | Instance ID, brands, user key hashes, provider token files, optional assistant profiles and storage marker |
 
-The app runs as UID 1000. It receives the connection volume read-only. Keep all three volumes private. Provider token files are plaintext with mode 0600, so protect the disk and encrypt backups. An environment setting for a named account takes priority over the saved file, even when the setting is explicitly empty. Remove or revoke superseded credentials separately.
+The app runs as UID 1000. It receives the connection volume read-only. Keep all three volumes private. Provider token files and [assistant keys](assistant.md) are plaintext with mode 0600, so protect the disk and encrypt backups. An environment setting for a named account takes priority over the saved file, even when the setting is explicitly empty. Remove or revoke superseded credentials separately.
 
 ### Upgrades and images
 

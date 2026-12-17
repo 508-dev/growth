@@ -21,6 +21,7 @@ Compose creates a private PostgreSQL 17 database and generates its passwords. On
 
 - Open [Settings](docs/images/brands.png) to add brands, edit names and timezones or keep a busy brand separate.
 - Use **Channels** for manual destinations, Buffer, Metricool or [direct connections](docs/direct.md) to your own social accounts.
+- Optionally, open **Settings → Writing & images** to [connect an assistant](docs/assistant.md) for drafting, rewriting and image work.
 - Open **New idea** to create your first post. Your access token stays in browser memory until sign-out or reload.
 
 See the [hosting guide](docs/hosting.md) for Coolify, frequent releases, backups, recovery, migration from SQLite and [read-only federation](docs/images/federation.png).
@@ -39,8 +40,10 @@ Open [Postbox](http://127.0.0.1:3080). Move the access key from `data/owner.key`
 
 1. Pick **Tide Atlas**. Open the fare alert to see its source brief and expiry. Try two channel drafts for the same idea, or start with **New idea**.
 2. Open a draft, submit for review, and approve or request changes. The owner can review their own work. Editing approved copy clears approval and the scheduled time.
-3. Schedule in UTC. Check the brand-local preview, including the date. A gap means a brand has no qualifying item that day. Due items stay visible until handled or expired. **Refresh** updates the dashboard.
+3. [Schedule in the brand’s timezone](docs/images/schedule-local.png). The preview shows the corresponding UTC time. If the clocks go back, choose the earlier or later occurrence. Postbox rejects skipped times.
 4. Copy the text into the channel's own tools. After passing it on, confirm manual handoff. [The recorded handoff and activity](docs/images/handoff.png) show who handled it. Copying alone leaves the status unchanged.
+
+Use **Previous week**, **Today** and **Next week** to browse. An open slot means a brand has no qualifying item that day. Start an idea there to prefill the brand and suggest that date when scheduling in the same session. Select a reminder to filter the draft queue and **Clear filter** to see all variants.
 
 A schedule is a reminder. Nothing is sent automatically. With direct publishing enabled, the owner can explicitly publish approved posts. Email stays manual. Reminders live in the dashboard. Each brand has its own rolling seven days, which can span eight dates in the combined view. [See the phone layout](docs/images/mobile.png).
 
@@ -104,8 +107,8 @@ An owner can open [**Channels**](docs/images/accounts.png) and choose **Add dest
 
 To use a provider account you already manage, follow these steps for each independent account.
 
-1. Choose **Add provider account**. Enter a short local ID, a display name and the account identifier for your provider. Choose the plan for Buffer. This saves a local profile. It does not connect a social network or purchase a plan.
-2. Choose [**Set token**](docs/images/provider-token.png). This saves a private file on the server and takes effect immediately. Alternatively, set the server environment variable shown for that profile and restart Postbox. Environment variables take precedence. For example, a Buffer profile named `harbour` uses `POSTBOX_BUFFER_HARBOUR`. A Metricool profile named `print` uses `POSTBOX_METRICOOL_PRINT`. Keep keys out of config files, screens and source control. A configured key still needs the right provider permissions.
+1. Choose **Add provider account**. Enter a display name and the account identifier for your provider. You can change the suggested local ID in **Advanced server settings** before saving. Choose the plan for Buffer. This saves a local profile. It does not connect a social network or purchase a plan.
+2. Choose [**Set token**](docs/images/provider-token.png). This saves a private file on the server and takes effect immediately. Alternatively, set the server environment variable shown under **Advanced account details** and restart Postbox. Environment variables take precedence. For example, a Buffer profile named `harbour` uses `POSTBOX_BUFFER_HARBOUR`. A Metricool profile named `print` uses `POSTBOX_METRICOOL_PRINT`. Keep keys out of config files, screens and source control. A configured key still needs the right provider permissions.
 3. Choose **Discover targets** to request the current list. Postbox saves the matching names and IDs locally. Refresh discovery after provider changes. Only the owner can browse the account list. Authorized collaborators see the account and target labels for their brand's mapped destinations.
 4. In **Add destination**, choose the brand, network, account and target. Select that destination when creating a new draft. Verify the destination before approving.
 
@@ -125,7 +128,7 @@ Existing `brand.buffer` mappings for Threads and LinkedIn with `BUFFER_TOKEN` st
 
 ### Text limits
 
-The editor counts while you type. You can save [over-limit work](docs/images/limit.png), but must shorten it before approval or delivery. Postbox applies [Buffer’s API counting rules](https://developers.buffer.com/guides/character-limits.html) for text drafts. Use explicit HTTP or HTTPS links with a full hostname. Bare domains and single-label names count as ordinary text. Postbox leaves URLs untouched and never visits them. The same LinkedIn and Bluesky estimates appear for manual destinations. Direct connections count the full text including links. These local checks are estimates. Providers can impose additional limits.
+The editor shows the remaining allowance while you type. Expand **Counting details** for the units and any link adjustments. You can save [over-limit work](docs/images/limit.png), but must shorten it before approval or delivery. Postbox applies [Buffer’s API counting rules](https://developers.buffer.com/guides/character-limits.html) for text drafts. Use explicit HTTP or HTTPS links with a full hostname. Bare domains and single-label names count as ordinary text. Postbox leaves URLs untouched and never visits them. The same LinkedIn and Bluesky estimates appear for manual destinations. Direct connections count the full text including links. These local checks are estimates. Providers can impose additional limits.
 
 For example, a 100-character link on [LinkedIn](docs/images/linkedin-links.png) uses 24 units. On [Bluesky](docs/images/bluesky-links.png) the host counts in full, plus up to 16 more graphemes for the path, query and fragment. The separate Bluesky byte check still uses the original text. Facebook and Threads count the full URL.
 

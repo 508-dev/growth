@@ -644,3 +644,43 @@ test('publishes a due native draft only after explicit owner confirmation and re
   assert.equal((await api('state')).activity[0].action, 'published');
   assert.equal(calls, 8);
 });
+
+test('only owners can configure or run inference, which cannot mutate drafts', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'postbox-inference-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let calls = 0;
+  const { api, approved, stop, start } = await fixture(t, undefined, undefined, {
+    dataDir, admin: { claimed: () => true },
+    inferenceFetch: async () => {
+      calls++;
+      return Response.json({ choices: [{ message: { content: 'A shorter invitation.' } }] });
+    },
+  });
+  const before = await approved();
+  const profile = { name: 'Coastal studio', provider: 'openai', apiKey: 'test-only-credential', textModel: 'mock-copy' };
+  const saved = await api('inference/save', { body: profile });
+  assert.ok(!JSON.stringify(saved).includes(profile.apiKey));
+  const { id } = saved.profiles[0];
+  await stop();
+  await start();
+  const state = await api('state');
+  assert.deepEqual(state.inference, saved);
+  assert.ok(!JSON.stringify(state).includes(profile.apiKey));
+  assert.ok(!('inference' in await api('summary')));
+  const generation = { id, prompt: 'Shorten', kind: 'text', text: before.text };
+  for (const role of ['agent', 'reader', 'editor']) {
+    if (role !== 'reader') assert.ok(!('inference' in await api('state', { role })));
+    for (const [path, body] of [['save', profile], ['remove', { id }], ['generate', generation]]) {
+      await api('inference/' + path, { role, body, status: 403 });
+    }
+  }
+  const oversized = 'a'.repeat(65536);
+  await api('inference/save', { body: { ...profile, extra: oversized }, status: 413 });
+  await api('inference/generate', { body: { ...generation, kind: 'image', image: oversized }, status: 400 });
+  assert.equal(calls, 0);
+  assert.deepEqual(await api('inference/generate', { body: generation }), { text: 'A shorter invitation.' });
+  assert.equal(calls, 1);
+  assert.deepEqual((await api('state')).drafts, state.drafts);
+  assert.deepEqual((await api('inference/remove', { body: { id } })).profiles, []);
+  await api('inference/generate', { body: generation, status: 404 });
+});

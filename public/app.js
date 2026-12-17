@@ -1,4 +1,5 @@
 import { renderAgenda, renderQueue, scheduleFields, rememberGap, resetPlanner } from './calendar.js';
+import { mountAssistant, mountSettings } from './assistant.js';
 import { measureText } from './text-length.js';
 
 const get = (id) => document.getElementById(id);
@@ -59,7 +60,7 @@ let writing = false;
 let reading = 0;
 let sessionVersion = 0;
 let backgroundReading = false;
-let formIsDirty;
+let formIsDirty, assistantGuard;
 
 function node(tag, value, className) {
   const item = document.createElement(tag);
@@ -217,7 +218,7 @@ function textUsage(text, destination) {
   const overBytes = maxBytes != null && bytes > maxBytes;
   const format = (n, units) => n + ' ' + (n === 1 ? units.slice(0, -1) : units);
   const counts = [limit == null ? format(count, unit || 'characters') :
-    format(Math.abs(limit - count), unit) + (over ? ' over the limit' : ' remaining')];
+    Math.abs(limit - count) + (over ? ' over the limit' : ' remaining')];
   if (overBytes && unit !== 'bytes') counts.push(format(bytes - maxBytes, 'bytes') + ' over the limit');
   const details = limit == null ? [] : [count + ' / ' + limit + ' ' + unit];
   if (maxBytes != null && (unit !== 'bytes' || limit !== maxBytes)) details.push(bytes + ' / ' + maxBytes + ' UTF-8 bytes');
@@ -341,19 +342,35 @@ function drawerError(message) {
   if (message) error.scrollIntoView({ block: 'center' });
 }
 
+function hasEdits() {
+  return formIsDirty?.() || assistantGuard?.isDirty() || assistantGuard?.isPending();
+}
+
+function updateGuard() {
+  if (writing || hasEdits()) window.addEventListener('beforeunload', warnBeforeUnload);
+  else window.removeEventListener('beforeunload', warnBeforeUnload);
+}
+
 function warnBeforeUnload(event) {
-  if (!writing && !formIsDirty?.()) return;
+  if (!writing && !hasEdits()) return;
   event.preventDefault();
   event.returnValue = true;
 }
 
 function clearFormGuard() {
-  formIsDirty = undefined;
-  if (!writing) window.removeEventListener('beforeunload', warnBeforeUnload);
+  formIsDirty = assistantGuard = undefined;
+  updateGuard();
 }
 
 function canDiscardForm() {
-  return !formIsDirty?.() || window.confirm('Discard unsaved changes?');
+  if (assistantGuard?.isPending()) {
+    if (panel?.type === 'settings') {
+      drawerError('Wait for the profile change to finish.');
+      return false;
+    }
+    return window.confirm('Leave while the assistant is working? You may still be charged and the result will be lost.');
+  }
+  return !hasEdits() || window.confirm('Discard unsaved changes?');
 }
 
 function focusForm(control, block = 'nearest') {
@@ -409,10 +426,6 @@ function makeForm(label, submit) {
     const values = () => JSON.stringify(fields.map((control) => control.type === 'checkbox' ? control.checked : control.value));
     const initial = values();
     formIsDirty = () => values() !== initial;
-    const updateGuard = () => {
-      if (formIsDirty?.()) window.addEventListener('beforeunload', warnBeforeUnload);
-      else window.removeEventListener('beforeunload', warnBeforeUnload);
-    };
     form.addEventListener('input', updateGuard);
     form.addEventListener('change', updateGuard);
   };
@@ -478,7 +491,7 @@ async function write(path, payload, onSuccess, onSaved) {
     }
   } finally {
     writing = false;
-    if (!formIsDirty?.()) window.removeEventListener('beforeunload', warnBeforeUnload);
+    updateGuard();
     dialog.classList.remove('is-saving');
     for (const control of controls) control.disabled = false;
   }
@@ -590,6 +603,7 @@ function openIdea(id, focusComposer = true) {
   };
   channel.addEventListener('change', updateChannel);
   updateChannel();
+  assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: copy, destination: selected, idea, info: state.inference, api });
   finish();
   if (focusComposer) focusForm(channel);
 }
@@ -721,6 +735,8 @@ function showAction(draft, action, name) {
     }
     liveUsage(form, text, () => destinationFor(draft));
     const image = destinationFor(draft).provider === 'instagram' ? instagramImageField(form, 'edit-image-url', draft.imageUrl || '') : null;
+    assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: text, destination: () => destinationFor(draft),
+      idea: state.ideas.find(item => item.id === draft.ideaId), info: state.inference, api });
     payload = () => image ? { text: text.value, imageUrl: image.value.trim() || null } : { text: text.value };
   } else if (action === 'request_changes') {
     const note = textField(form, 'review-note', 'Review note', 500, { multiline: true });
@@ -1083,6 +1099,10 @@ function openSettings(message = '') {
   }
   const federation = button('Connected Postbox instances', openFederation);
   federation.id = 'federation';
+  if (state.inference) controls.append(button('Writing & images', () => {
+    get('inference-add').focus({ preventScroll: true });
+    get('inference-settings').scrollIntoView({ block: 'start' });
+  }));
   controls.append(federation);
   context.append(controls);
   if (message) {
@@ -1110,6 +1130,12 @@ function openSettings(message = '') {
     brands.append(row);
   }
   context.append(brands);
+  assistantGuard = mountSettings({ context, info: state.inference, api, onGuardChange: updateGuard, onChange(next) {
+    clearFormGuard();
+    state.inference = next;
+    openSettings('Assistant settings saved.');
+    get('inference-add')?.focus();
+  } });
 }
 
 function openBrandForm(brand) {
@@ -1371,7 +1397,7 @@ get('view-all-brands').addEventListener('click', () => {
 get('new-idea').addEventListener('click', () => openNewIdea());
 get('refresh').addEventListener('click', async () => {
   if (writing || reading || !canDiscardForm()) return;
-  if (formIsDirty?.()) get('drawer').close();
+  if (hasEdits()) get('drawer').close();
   try {
     await refresh();
     notice('');
@@ -1389,6 +1415,7 @@ get('drawer').addEventListener('close', () => {
   if (get('drawer').open) return;
   clearFormGuard();
   panel = undefined;
-  const providerToken = get('provider-token');
-  if (providerToken) providerToken.value = '';
+  // Drop file inputs, image previews and credential fields as soon as the panel closes.
+  get('drawer-object').replaceChildren();
+  get('drawer-form').replaceChildren();
 });

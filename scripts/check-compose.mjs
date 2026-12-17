@@ -92,6 +92,7 @@ try {
   for (const provider of ['buffer', 'metricool']) {
     await click('#add-account');
     await page.selectOption('#account-provider', provider);
+    await click('.account-fields > summary');
     await fill('#account-id', provider);
     await fill('#account-name', provider === 'buffer' ? 'Coastal routes' : 'Print studio');
     await fill('#account-remote-id', provider === 'buffer' ? 'fixture-org' : '123');
