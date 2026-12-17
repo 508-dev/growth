@@ -143,14 +143,16 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
   const media = node('section', null, 'inference-result inference-stack');
   media.setAttribute('aria-label', 'Image preview');
   media.hidden = true;
-  const picture = node('img');
-  picture.id = 'assistant-image-preview';
-  picture.alt = 'Generated image preview';
+  const dimensions = node('span', null, 'subtle');
+  dimensions.id = 'assistant-image-dimensions';
+  const mediaHeading = node('div', null, 'inference-image-heading');
+  mediaHeading.append(node('h4', 'Image preview'), dimensions);
+  const frame = node('div', null, 'inference-image-frame');
   const download = node('a', 'Download image');
   download.id = 'assistant-download';
-  media.append(node('h4', 'Image preview'), download,
+  media.append(mediaHeading, download,
     node('p', 'Download this image before saving or closing the draft. The preview is temporary.', 'inference-disclosure'),
-    picture, node('p', 'To use this image in a post, host the downloaded file manually and paste its public URL where the channel supports images.', 'subtle'));
+    frame, node('p', 'To use this image in a post, host the downloaded file manually and paste its public URL where the channel supports images.', 'subtle'));
   preview.append(node('h4', 'Copy preview'), copyPreview, apply);
   const run = button('assistant-run', operations[operation.value], generate, true);
   run.setAttribute('aria-describedby', disclosure.id);
@@ -160,6 +162,7 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
 
   let pending = false;
   let lastImage;
+  let downloadStarted = false;
   let copyResult;
   let seededPrompt;
   let observedChannel;
@@ -197,11 +200,14 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
     lastOption.disabled = !lastImage;
     const selected = selectedProfile();
     if (selected) {
-      const provider = providers[selected.provider]?.label || selected.provider;
+      const preset = providers[selected.provider];
+      const provider = preset?.label || selected.provider;
+      const endpoint = preset?.gateway && selected.baseUrl
+        ? provider + ' at ' + new URL(selected.baseUrl).host : provider;
       const model = imageTask ? selected.imageModel : selected.textModel;
       const content = operation.value === 'edit-text' ? 'your prompt and current draft copy'
         : editingImage ? 'your prompt and selected image' : 'your prompt';
-      disclosure.textContent = 'Sends ' + content + ' to ' + provider + ' (' + model + '). Your provider may charge for this request.';
+      disclosure.textContent = 'Sends ' + content + ' to ' + endpoint + ' (' + model + '). Your provider may charge for this request.';
     }
     run.textContent = pending ? 'Working…' : operations[operation.value];
     run.disabled = pending || !selected || !prompt.value.trim();
@@ -286,8 +292,21 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
       if (imageResult) {
         const extension = imageExtension(result.image);
         if (!extension) throw new Error('The provider returned an invalid image.');
+        const picture = node('img');
+        picture.id = 'assistant-image-preview';
+        picture.alt = 'Generated image preview';
+        picture.src = result.image;
+        try {
+          await picture.decode();
+        } catch {
+          throw new Error('The generated image could not be displayed.');
+        }
+        if (!isActive(panel)) return;
+        if (snapshot.channel !== channel()) return report('The channel changed. Run the assistant again for the updated draft.', true);
+        dimensions.textContent = picture.naturalWidth + ' × ' + picture.naturalHeight + ' px';
+        frame.replaceChildren(picture);
         lastImage = result.image;
-        picture.src = lastImage;
+        downloadStarted = false;
         download.href = lastImage;
         download.download = 'postbox-image.' + extension;
       } else {
@@ -328,6 +347,21 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
     checkDraft();
   });
   form.addEventListener('change', checkDraft);
+  form.addEventListener('submit', (event) => {
+    if (!pending && (!lastImage || downloadStarted ||
+      window.confirm('The generated image has not been downloaded. Save the draft and lose the image preview?'))) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    panel.open = true;
+    if (pending) {
+      report('Wait for the assistant to finish before saving the draft.');
+      run.scrollIntoView({ block: 'center' });
+    } else {
+      download.focus({ preventScroll: true });
+      media.scrollIntoView({ block: 'start' });
+    }
+  }, { capture: true });
+  download.addEventListener('click', () => { downloadStarted = true; });
   panel.addEventListener('toggle', checkDraft);
   operation.addEventListener('change', setTask);
   profile.addEventListener('change', sync);
@@ -370,7 +404,7 @@ export function mountSettings({ context, info, api, onChange }) {
   const gateway = field(editor, 'inference-gateway', 'Trusted gateway', 'select');
   const gatewayNote = node('p', 'Ask your operator to configure POSTBOX_INFERENCE_GATEWAYS to use this preset.', 'subtle');
   editor.append(gatewayNote);
-  const models = node('div', null, 'inference-grid');
+  const models = node('div', null, 'inference-stack');
   editor.append(models);
   const textModel = field(models, 'inference-text-model', 'Text model');
   const imageModel = field(models, 'inference-image-model', 'Image model');

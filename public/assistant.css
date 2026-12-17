@@ -134,10 +134,27 @@
   scroll-margin-block-start: .75rem;
 }
 
-.inference-result img {
-  max-width: 100%;
-  max-height: 25rem;
+.inference-image-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+
+.inference-image-frame {
+  display: grid;
+  justify-items: center;
+  padding: .5rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.inference-image-frame img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: min(25rem, 55dvh);
   border-radius: 6px;
   object-fit: contain;
-  object-position: left;
 }
