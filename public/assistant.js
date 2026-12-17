@@ -1,7 +1,7 @@
 const providers = {
-  openai: { label: 'OpenAI', text: 'gpt-4.1-mini', image: 'gpt-image-1' },
-  openrouter: { label: 'OpenRouter', text: 'openai/gpt-4.1-mini', image: 'google/gemini-2.5-flash-image' },
-  anthropic: { label: 'Anthropic', text: 'claude-sonnet-4-5' },
+  openai: { label: 'OpenAI', text: 'gpt-5.4-mini', image: 'gpt-image-2' },
+  openrouter: { label: 'OpenRouter', text: 'openai/gpt-5.4-mini', image: 'google/gemini-2.5-flash-image' },
+  anthropic: { label: 'Anthropic (Claude)', text: 'claude-sonnet-4-6' },
   litellm: { label: 'LiteLLM', gateway: true },
   bifrost: { label: 'Bifrost', gateway: true },
   compatible: { label: 'OpenAI-compatible', gateway: true },
@@ -117,6 +117,7 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
     const modelField = value.endsWith('image') ? 'imageModel' : 'textModel';
     if (profiles.some((profile) => profile[modelField])) option(operation, value, label);
   }
+  if (input.value.trim() && profiles.some(({ textModel }) => textModel)) operation.value = 'edit-text';
   const profile = field(row, 'assistant-profile', 'Profile', 'select');
   const prompt = field(body, 'assistant-prompt', 'Prompt', 'textarea');
   prompt.maxLength = 4000;
@@ -134,24 +135,28 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
   disclosure.id = 'assistant-disclosure';
 
   const preview = node('section', null, 'inference-result inference-stack');
-  preview.setAttribute('aria-label', 'Assistant preview');
+  preview.setAttribute('aria-label', 'Copy preview');
   preview.hidden = true;
   const copyPreview = node('div', null, 'inference-copy');
   copyPreview.id = 'assistant-copy-preview';
   const apply = button('assistant-apply', 'Apply to draft', applyCopy);
-  const media = node('div', null, 'inference-stack');
+  const media = node('section', null, 'inference-result inference-stack');
+  media.setAttribute('aria-label', 'Image preview');
+  media.hidden = true;
   const picture = node('img');
   picture.id = 'assistant-image-preview';
   picture.alt = 'Generated image preview';
   const download = node('a', 'Download image');
   download.id = 'assistant-download';
-  media.append(picture, download, node('p', 'To use this image in a post, download it, host it manually, and paste its public URL where the channel supports images.', 'subtle'));
-  preview.append(node('h4', 'Preview'), copyPreview, apply, media);
+  media.append(node('h4', 'Image preview'), download,
+    node('p', 'Download this image before saving or closing the draft. The preview is temporary.', 'inference-disclosure'),
+    picture, node('p', 'To use this image in a post, host the downloaded file manually and paste its public URL where the channel supports images.', 'subtle'));
+  preview.append(node('h4', 'Copy preview'), copyPreview, apply);
   const run = button('assistant-run', operations[operation.value], generate, true);
   run.setAttribute('aria-describedby', disclosure.id);
   body.append(shortcuts, imageInputs, disclosure, run);
   const report = status(body, 'assistant-status');
-  body.append(preview);
+  body.append(preview, media);
 
   let pending = false;
   let lastImage;
@@ -259,8 +264,10 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
       payload.text = original;
     }
     pending = true;
-    preview.hidden = true;
-    copyResult = undefined;
+    if (payload.kind === 'text') {
+      preview.hidden = true;
+      copyResult = undefined;
+    }
     panel.setAttribute('aria-busy', 'true');
     report('Waiting for the provider…');
     sync();
@@ -275,7 +282,8 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
       const stale = snapshot.channel !== channel() || (payload.kind === 'text' &&
         (snapshot.version !== copyVersion || original !== input.value));
       if (stale) return report('The draft or channel changed. Run the assistant again for the updated draft.', true);
-      if (payload.kind === 'image') {
+      const imageResult = payload.kind === 'image';
+      if (imageResult) {
         const extension = imageExtension(result.image);
         if (!extension) throw new Error('The provider returned an invalid image.');
         lastImage = result.image;
@@ -289,10 +297,10 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
         copyResult = { ...snapshot, text: result.text };
         copyPreview.textContent = result.text;
       }
-      media.hidden = payload.kind !== 'image';
-      copyPreview.hidden = apply.hidden = payload.kind !== 'text';
-      preview.hidden = false;
-      report(payload.kind === 'image' ? 'Image ready to download.' : 'Copy ready to review.');
+      const resultPanel = imageResult ? media : preview;
+      resultPanel.hidden = false;
+      report(imageResult ? 'Image ready to download.' : 'Copy ready to review.');
+      if (panel.open) resultPanel.scrollIntoView({ block: 'start' });
     } catch (error) {
       if (isActive(panel)) report(error.message || 'The assistant request failed.', true);
     } finally {
@@ -530,8 +538,14 @@ export function mountSettings({ context, info, api, onChange }) {
     }
   }
 
-  provider.addEventListener('change', () => setPreset({ defaults: true }));
-  gateway.addEventListener('change', sync);
+  provider.addEventListener('change', () => {
+    key.value = '';
+    setPreset({ defaults: true });
+  });
+  gateway.addEventListener('change', () => {
+    key.value = '';
+    sync();
+  });
   editor.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing && event.target instanceof HTMLInputElement) {
       event.preventDefault();
