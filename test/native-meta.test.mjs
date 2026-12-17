@@ -138,3 +138,40 @@ test('times out a stalled final response body and treats the outcome as uncertai
   t.mock.timers.tick(5000);
   assert.equal((await result).status, 'uncertain');
 });
+
+test('matches direct Instagram image URL checks before issuing any request', async () => {
+  const { fetchImpl, calls } = fixture([]);
+  const args = { provider: 'instagram', remoteId, targetId: remoteId, token, text, fetchImpl };
+  for (const imageUrl of [
+    'https://127.0.0.1/example.jpeg',
+    'https://[::1]/example.jpeg',
+    'https://192.0.2.1/example.jpeg',
+    'https://singlelabel/example.jpeg',
+    'https://media.localhost./example.jpeg',
+    'https://media.local/example.jpeg',
+    'https://media.internal/example.jpeg',
+    'https://media.home.arpa/example.jpeg',
+    'https://user@media.example.test/example.jpeg',
+    'https://@media.example.test/example.jpeg',
+    'https://media.example.test/example.jpeg#',
+    'https://media.example.test/example image.jpeg',
+    'https://media.example.test/' + 'a'.repeat(2048),
+  ]) {
+    assert.equal((await publishMeta({ ...args, imageUrl })).status, 'rejected', imageUrl);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('compares large numeric Instagram user IDs without rounding', async () => {
+  const exact = '9007199254740993';
+  const rounded = '9007199254740992';
+  const identity = () => new Response(`{"id":"123","user_id":${exact},"username":"print_desk"}`);
+  const { fetchImpl, calls } = fixture([identity(), identity(), identity()]);
+  const args = { provider: 'instagram', token, text, imageUrl, fetchImpl };
+  assert.deepEqual(await discoverMeta({ ...args, remoteId: exact }), [
+    { id: exact, name: 'print_desk', network: 'instagram' },
+  ]);
+  await assert.rejects(discoverMeta({ ...args, remoteId: rounded }), /Could not verify the Meta account/);
+  assert.equal((await publishMeta({ ...args, remoteId: rounded, targetId: rounded })).status, 'rejected');
+  assert.ok(calls.every(({ init }) => init.method === 'GET'));
+});

@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const networks = new Map([
@@ -19,7 +20,13 @@ async function readJson(response) {
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) return JSON.parse(json + decoder.decode());
+      if (done) {
+        return JSON.parse(json + decoder.decode(), (key, value, context) => {
+          if (key !== 'user_id' || typeof value !== 'number') return value;
+          // Instagram can encode its identifier as an integer beyond Number precision.
+          return numericId(context?.source) ? context.source : null;
+        });
+      }
       bytes += value.byteLength;
       if (bytes > maxResponseBytes) throw new Error();
       json += decoder.decode(value, { stream: true });
@@ -70,8 +77,7 @@ async function identity(account) {
   const { provider, remoteId, fields, label, token } = account;
   const { ok, data } = await request(account, 'me', { fields });
   if (!ok || !data || data.error) throw new Error();
-  const rawId = provider === 'instagram' ? data.user_id : data.id;
-  const id = Number.isSafeInteger(rawId) ? String(rawId) : rawId;
+  const id = provider === 'instagram' ? data.user_id : data.id;
   if (id !== remoteId || id.includes(token)) throw new Error();
   if (provider === 'facebook_page' && (typeof data.category !== 'string' || !data.category.trim())) throw new Error();
   const rawName = provider === 'facebook_page' ? data.name : data.username;
@@ -107,9 +113,15 @@ async function prepareContainer(account, text, imageUrl) {
 }
 
 function verifyImage(imageUrl) {
-  if (typeof imageUrl !== 'string' || imageUrl.length > 4096) throw new Error();
-  const url = new URL(imageUrl);
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error();
+  if (typeof imageUrl !== 'string' || imageUrl.length > 2048 || imageUrl.includes('\0')) throw new Error();
+  const text = imageUrl;
+  const url = /^https:\/\/[^/]/i.test(text) && !/[\s\\]/u.test(text) ? URL.parse(text) : null;
+  const host = url?.hostname.replace(/\.$/, '');
+  if (!url || url.username || url.password || text.includes('#') || text.split('/')[2].includes('@') ||
+      !host.includes('.') || isIP(host) || /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/.test(host) ||
+      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    throw new Error();
+  }
 }
 
 export async function publishMeta({ provider, remoteId, token, targetId, text, imageUrl, fetchImpl = globalThis.fetch }) {
