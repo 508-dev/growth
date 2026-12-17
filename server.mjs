@@ -112,7 +112,7 @@ function validateImageUrl(channel, value, required = false) {
   const text = string(value, 'imageUrl', 2048);
   const url = /^https:\/\/[^/]/i.test(text) && !/[\s\\]/u.test(text) ? URL.parse(text) : null;
   const host = url?.hostname.replace(/\.$/, '');
-  if (!url || url.username || url.password || text.split('/')[2].includes('@') ||
+  if (!url || url.username || url.password || text.includes('#') || text.split('/')[2].includes('@') ||
       !host.includes('.') || isIP(host) || /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/.test(host) ||
       !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
     invalid('Provide an HTTPS image URL with a public hostname.');

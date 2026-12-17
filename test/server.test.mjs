@@ -527,7 +527,13 @@ test('publishes a due native draft only after explicit owner confirmation and re
   } });
   const item = await idea();
   const body = { ideaId: item.id, channel: channel.id, text: 'A fictional caption' };
-  for (const imageUrl of ['http://example.com/photo.jpg', 'https://127.0.0.1/photo.jpg', 'https://user@example.com/photo.jpg']) {
+  for (const imageUrl of [
+    'http://example.com/photo.jpg',
+    'https://127.0.0.1/photo.jpg',
+    'https://user@example.com/photo.jpg',
+    'https://example.com/photo.jpg#preview',
+    'https://example.com/photo.jpg#',
+  ]) {
     await api('drafts', { status: 400, body: { ...body, imageUrl } });
   }
   const { draft: draftRow } = await api('drafts', { status: 201, body });
@@ -539,7 +545,20 @@ test('publishes a due native draft only after explicit owner confirmation and re
   assert.equal(edited.imageUrl, imageUrl);
   const ready = await act(await act(edited, 'submit'), 'approve');
   const scheduledAt = '2026-03-09T06:30:00.000Z';
-  const slot = await act(ready, 'schedule', { scheduledAt });
+  const originalSlot = await act(ready, 'schedule', { scheduledAt });
+  const replacementUrl = 'https://example.com/replacement?format=jpg';
+  await act(originalSlot, 'edit', { text: body.text, imageUrl: replacementUrl + '#preview' }, { status: 400 });
+  const revised = await act(originalSlot, 'edit', { text: body.text, imageUrl: replacementUrl });
+  assert.equal(revised.text, originalSlot.text);
+  assert.equal(revised.imageUrl, replacementUrl);
+  assert.equal(revised.status, 'draft');
+  assert.equal(revised.scheduledAt, null);
+  await act(revised, 'publish', { confirm: true }, { status: 403 });
+  const revisedReview = await act(revised, 'submit');
+  await act(revisedReview, 'publish', { confirm: true }, { status: 403 });
+  const reapproved = await act(revisedReview, 'approve');
+  assert.ok(reapproved.allowedActions.includes('publish'));
+  const slot = await act(reapproved, 'schedule', { scheduledAt });
   await act(slot, 'publish', { confirm: true }, { status: 403 });
   setTime(scheduledAt);
   await act(slot, 'publish', { confirm: true }, { role: 'editor', status: 403 });
@@ -552,7 +571,7 @@ test('publishes a due native draft only after explicit owner confirmation and re
   const pending = act(slot, 'publish', { confirm: true });
   try {
     const request = await Promise.race([entered.promise, pending]);
-    assert.equal(request.imageUrl, imageUrl);
+    assert.equal(request.imageUrl, replacementUrl);
     assert.equal(request.draftId, slot.id);
     assert.equal(request.version, slot.version + 1);
     const publishing = (await api('state')).drafts[0];
