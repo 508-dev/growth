@@ -12,6 +12,7 @@ const channelGuidance = {
   reddit: ['Reddit', 'Include the subreddit, post title and body.'],
   email: ['Email', 'Include the subject line, preview text and email body.'],
 };
+const directCopyGuidance = 'Enter only the final caption or post text. Keep private notes and media instructions out of this field.';
 const directAccounts = {
   instagram: ['Instagram', 'Instagram professional account ID', 'Use the user_id returned by /me with Instagram Login. Use a token authorized to publish to that professional account.'],
   threads: ['Threads', 'Threads user ID', 'Use the id returned by the Threads /me endpoint. Use a token with publishing permission for that profile.'],
@@ -570,8 +571,9 @@ function openIdea(id) {
   const updateChannel = () => {
     const { network, provider } = selected();
     imageGroup.hidden = image.disabled = provider !== 'instagram';
-    guidance.textContent = network === 'bluesky' ? 'Write the Bluesky post as plain text.' :
-      channelGuidance[network]?.[1] || 'Include the copy and any notes for manual handoff.';
+    guidance.textContent = isDirect(provider) ? directCopyGuidance :
+      network === 'bluesky' ? 'Write the Bluesky post as plain text.' :
+        channelGuidance[network]?.[1] || 'Include the copy and any notes for manual handoff.';
     updateCount();
   };
   channel.addEventListener('change', updateChannel);
@@ -678,6 +680,12 @@ function showAction(draft, action, name) {
   let payload = () => ({});
   if (action === 'edit') {
     const text = textField(form, 'edit-text', 'Draft copy', 8000, { multiline: true, value: draft.text });
+    if (isDirect(destinationFor(draft).provider)) {
+      const guidance = node('p', directCopyGuidance, 'subtle');
+      guidance.id = 'edit-direct-guidance';
+      text.setAttribute('aria-describedby', guidance.id);
+      form.append(guidance);
+    }
     liveUsage(form, text, () => destinationFor(draft));
     const image = destinationFor(draft).provider === 'instagram' ? instagramImageField(form, 'edit-image-url', draft.imageUrl || '') : null;
     payload = () => image ? { text: text.value, imageUrl: image.value.trim() || null } : { text: text.value };
