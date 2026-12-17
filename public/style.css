@@ -187,3 +187,9 @@ dialog::backdrop { background: #28201970; }
 .check-row { display: flex; align-items: baseline; gap: .5rem; }
 form .check-row input { width: auto; }
 .peer-counts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .35rem; }
+
+.badge.publish_uncertain { background: #f8e9ba; color: #614602; }
+.badge.published { background: #e1eddf; color: #2e532f; }
+.badge.publishing { background: #e8e8f6; color: #404478; }
+.image-field, .publish-preview { display: grid; gap: .65rem; }
+.publish-preview { padding: .75rem; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }

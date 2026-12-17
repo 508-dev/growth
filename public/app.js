@@ -12,18 +12,35 @@ const channelGuidance = {
   reddit: ['Reddit', 'Include the subreddit, post title and body.'],
   email: ['Email', 'Include the subject line, preview text and email body.'],
 };
+const directAccounts = {
+  instagram: ['Instagram', 'Instagram professional account ID', 'Use a Meta token authorized to publish to this Instagram account.'],
+  threads: ['Threads', 'Threads user ID', 'Use a Threads token with publishing permission for this profile.'],
+  facebook_page: ['Facebook Pages', 'Facebook Page ID', 'Use a Page access token with publishing permission for this Page.'],
+  linkedin: ['LinkedIn', 'LinkedIn OpenID Connect subject', 'Use a member token with identity and posting permissions.'],
+  mastodon: ['Mastodon', 'Mastodon account ID and host', 'Enter a numeric ID followed by @ and the lowercase server host. The host must be listed in POSTBOX_MASTODON_HOSTS. Use an access token authorized to post.'],
+  bluesky: ['Bluesky', 'Bluesky handle', 'Use a lowercase handle without @ and an app password for that account.'],
+};
+
+function isDirect(provider) {
+  return Object.hasOwn(directAccounts, provider);
+}
+
 const statuses = {
   draft: 'Draft', review: 'In review', approved: 'Approved', scheduled: 'Scheduled',
   handed_off: 'Handed off', sending: 'Sending', buffer_draft: 'Buffer draft',
+  publishing: 'Publishing', publish_uncertain: 'Public post unconfirmed', published: 'Published',
   uncertain: 'Needs reconciliation', archived: 'Archived',
 };
 const labels = {
   edit: 'Edit copy', submit: 'Submit for review', approve: 'Approve',
   request_changes: 'Request changes', schedule: 'Schedule', handoff: 'Confirm manual handoff',
-  buffer: 'Send to Buffer drafts', resolve: 'Resolve Buffer handoff', archive: 'Archive',
+  publish: 'Publish publicly', buffer: 'Send to Buffer drafts', resolve: 'Resolve Buffer handoff', archive: 'Archive',
 };
 
 const historyLabels = {
+  publish: 'Requested public post', published: 'Published publicly', publish_success: 'Published publicly',
+  publish_rejected: 'Provider rejected public post', publish_uncertain: 'Public post outcome unconfirmed',
+  publish_resolve_found: 'Confirmed public post', publish_resolve_absent: 'Confirmed public post absent',
   create: 'Created draft', edit: 'Edited copy', submit: 'Submitted for review',
   approve: 'Approved', request_changes: 'Requested changes', schedule: 'Set schedule',
   handoff: 'Confirmed manual handoff', buffer: 'Requested Buffer draft',
@@ -179,7 +196,7 @@ function destinationFor(draft) {
 }
 
 function destinationLabel(destination, compact = false) {
-  const provider = { manual: 'Manual', buffer: 'Buffer', metricool: 'Metricool manual' }[destination.provider];
+  const provider = { manual: 'Manual', buffer: 'Buffer', metricool: 'Metricool manual' }[destination.provider] || (isDirect(destination.provider) ? 'Direct publishing' : destination.provider);
   const network = state.networks.find(({ id }) => id === destination.network)?.name;
   const context = compact
     ? [destination.provider !== 'manual' && provider]
@@ -231,8 +248,8 @@ function renderAgenda(brands, drafts) {
   const agenda = get('agenda');
   agenda.replaceChildren();
   const weeks = brands.map((brand) => ({ brand, today: localDate(state.now, brand.timezone) }));
-  const datedDrafts = drafts.filter((draft) => draft.scheduledDate && (['handed_off', 'buffer_draft'].includes(draft.status) ||
-    (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))));
+  const datedDrafts = drafts.filter((draft) => draft.scheduledDate && (['handed_off', 'buffer_draft', 'published'].includes(draft.status) ||
+    (!draft.expired && ['scheduled', 'sending', 'uncertain', 'publishing', 'publish_uncertain'].includes(draft.status))));
   const candidateDates = weeks.flatMap(({ today }) => Array.from({ length: 7 }, (_, index) => offsetDate(today, index)));
   const dates = [...new Set(candidateDates)].sort();
   agenda.classList.toggle('split-week', dates.length === 8);
@@ -314,7 +331,7 @@ function render() {
   const review = drafts.filter((draft) => draft.status === 'review' && !draft.expired);
   const reminders = get('reminders');
   reminders.replaceChildren();
-  const uncertain = drafts.filter((draft) => draft.status === 'uncertain');
+  const uncertain = drafts.filter((draft) => ['uncertain', 'publish_uncertain'].includes(draft.status));
   const groups = [
     ['reconcile', uncertain, 'to reconcile', 'due-reminder'],
     ['due', due, 'due for handoff', 'due-reminder'],
@@ -347,7 +364,7 @@ function render() {
     return card;
   }));
   const priority = (draft) => {
-    if (draft.status === 'uncertain') return 0;
+    if (['uncertain', 'publish_uncertain'].includes(draft.status)) return 0;
     if (draftAttention(draft) === 'Expired') return 4;
     if (draft.due) return 1;
     return draft.status === 'review' ? 2 : 3;
@@ -379,7 +396,7 @@ function render() {
 }
 
 function draftAttention(draft) {
-  if (['handed_off', 'buffer_draft', 'archived'].includes(draft.status)) return '';
+  if (['handed_off', 'buffer_draft', 'published', 'archived'].includes(draft.status)) return '';
   if (draft.expired) return 'Expired';
   return draft.due ? 'Due' : '';
 }
@@ -456,19 +473,26 @@ async function write(path, payload, onSuccess) {
       scheduled: 'Buffer rejected this draft. It remains scheduled for handoff.',
       uncertain: 'Buffer may have received this draft. Check Buffer and record the outcome before trying another handoff.',
     };
-    const bufferMessage = bufferGuidance[bufferStatus] &&
-      (typeof result.message === 'string' && result.message.trim() ? result.message : bufferGuidance[bufferStatus]);
+    const publishStatus = path.endsWith('/publish') ? result.draft?.status : null;
+    const publishGuidance = {
+      approved: 'The provider rejected the post. It remains approved.',
+      scheduled: 'The provider rejected the post. It remains scheduled.',
+      publish_uncertain: 'The provider may have published this post. Check the destination and record the outcome before retrying.',
+    };
+    const fallback = bufferGuidance[bufferStatus] || publishGuidance[publishStatus];
+    const handoffMessage = fallback &&
+      (typeof result.message === 'string' && result.message.trim() ? result.message : fallback);
     try {
       await refresh(false);
       onSuccess(result);
       notice('');
-      if (bufferMessage) drawerError(bufferMessage);
+      if (handoffMessage) drawerError(handoffMessage);
     } catch {
-      if (bufferMessage) {
+      if (handoffMessage) {
         state.drafts = state.drafts.map((draft) => draft.id === result.draft.id ? result.draft : draft);
         render();
         onSuccess(result);
-        drawerError(bufferMessage);
+        drawerError(handoffMessage);
         notice('Refresh to load the latest workspace.');
       } else {
         dialog.close();
@@ -502,6 +526,17 @@ function openNewIdea(brandId = state.brands.find((brand) => inView(brand, get('b
   title.focus();
 }
 
+function instagramImageField(form, id, value = '') {
+  const input = textField(form, id, 'Public JPEG image URL', 2048, { value, required: false });
+  input.type = 'url';
+  input.pattern = 'https://.+';
+  const hint = node('p', 'Use an HTTPS URL that the provider can access. An image is required before approval.', 'subtle');
+  hint.id = id + '-hint';
+  input.setAttribute('aria-describedby', hint.id);
+  form.append(hint);
+  return input;
+}
+
 function openIdea(id) {
   const idea = state.ideas.find((item) => item.id === id);
   showPanel('idea', id, idea.title);
@@ -516,7 +551,9 @@ function openIdea(id) {
     return;
   }
   const { form, finish } = makeForm('Create draft', () => {
-    write('/drafts', { ideaId: id, channel: channel.value, text: copy.value }, ({ draft }) => openDraft(draft.id));
+    const payload = { ideaId: id, channel: channel.value, text: copy.value };
+    if (selected().provider === 'instagram' && image.value.trim()) payload.imageUrl = image.value.trim();
+    write('/drafts', payload, ({ draft }) => openDraft(draft.id));
   });
   const channel = field(form, 'draft-channel', 'Channel', node('select'));
   options(channel, destinations.map((destination) => [destination.id, destinationLabel(destination)]));
@@ -527,8 +564,12 @@ function openIdea(id) {
   const copy = textField(form, 'draft-text', 'Draft copy', 8000, { multiline: true });
   copy.setAttribute('aria-describedby', guidance.id);
   const updateCount = liveUsage(form, copy, selected);
+  const imageGroup = node('div', null, 'image-field');
+  const image = instagramImageField(imageGroup, 'draft-image-url');
+  form.append(imageGroup);
   const updateChannel = () => {
-    const { network } = selected();
+    const { network, provider } = selected();
+    imageGroup.hidden = image.disabled = provider !== 'instagram';
     guidance.textContent = network === 'bluesky' ? 'Write the Bluesky post as plain text.' :
       channelGuidance[network]?.[1] || 'Include the copy and any notes for manual handoff.';
     updateCount();
@@ -556,11 +597,23 @@ function renderDraftContext(id) {
   updateUsage(count, draft.text, destination);
   const overLimit = textUsage(draft.text, destination).over;
   target.append(meta, node('p', draft.text, 'prose'), count);
-  if (overLimit) target.append(node('p', 'Shorten the copy before approval or Buffer handoff.', 'subtle'));
+  const direct = isDirect(destination.provider);
+  const needsImage = destination.provider === 'instagram' && !draft.imageUrl;
+  if (draft.imageUrl) target.append(node('p', 'Image URL · ' + draft.imageUrl, 'subtle'));
+  if (overLimit) target.append(node('p', direct ? 'Shorten the copy before approval or publishing.' :
+    'Shorten the copy before approval or handoff.', 'subtle'));
+  if (needsImage) target.append(node('p', 'Add a public HTTPS JPEG image URL before approving this Instagram draft.', 'subtle'));
+  if (direct && ['draft', 'review', 'approved', 'scheduled'].includes(draft.status) &&
+      !destination.archived && !destination.canPublish) {
+    target.append(node('p', 'Direct publishing is unavailable. Check that POSTBOX_ENABLE_PUBLISH=1 and that the connected account has a valid token and verified target.', 'subtle'));
+  } else if (direct && draft.status === 'scheduled' && !draft.due) {
+    target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
+  }
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
   const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
   if (expiresAt) target.append(node('p', (draft.expired ? 'Idea expired ' : 'Idea expires ') + displayTime(expiresAt, brand.timezone), 'subtle'));
   if (draft.note) target.append(node('p', 'Review note · ' + draft.note, 'prose'));
+  if (draft.postId) target.append(node('p', 'Published post ID · ' + draft.postId, 'subtle'));
   if (draft.bufferId) target.append(node('p', 'Buffer draft ID · ' + draft.bufferId, 'subtle'));
   const actions = node('div', null, 'actions');
   actions.append(button('Copy draft', async (event) => {
@@ -573,11 +626,13 @@ function renderDraftContext(id) {
     }
   }));
   for (const action of draft.allowedActions) {
-    const name = action === 'schedule' && draft.status === 'scheduled' ? 'Reschedule' : labels[action];
+    if (action === 'publish' && !(draft.status === 'approved' || (draft.status === 'scheduled' && draft.due))) continue;
+    const name = action === 'resolve' && direct ? 'Resolve public post' : action === 'schedule' && draft.status === 'scheduled' ? 'Reschedule' : labels[action];
     if (!name) continue;
     const control = button(name, () => showAction(draft, action, name));
     control.dataset.action = action;
-    control.disabled = overLimit && ['approve', 'buffer'].includes(action);
+    control.disabled = (overLimit && ['approve', 'buffer', 'publish'].includes(action)) ||
+      (needsImage && ['approve', 'publish'].includes(action));
     actions.append(control);
   }
   target.append(actions);
@@ -611,20 +666,21 @@ function showAction(draft, action, name) {
       drawerError('The draft changed. Keep a copy of your input, then reopen the action to use the latest revision.');
       return;
     }
-    if (['approve', 'buffer'].includes(action) && textUsage(latest.text, destinationFor(latest)).over) {
-      drawerError('Shorten the copy before approval or Buffer handoff.');
+    if (['approve', 'buffer', 'publish'].includes(action) && textUsage(latest.text, destinationFor(latest)).over) {
+      drawerError('Shorten the copy before continuing.');
       return;
     }
     const fields = payload();
     if (fields) write('/drafts/' + encodeURIComponent(draft.id) + '/' + action,
       { version: draft.version, ...fields }, () => openDraft(draft.id));
   };
-  const { form, finish } = makeForm(name, submit);
+  const { form, finish } = makeForm(action === 'publish' ? 'Publish now' : name, submit);
   let payload = () => ({});
   if (action === 'edit') {
     const text = textField(form, 'edit-text', 'Draft copy', 8000, { multiline: true, value: draft.text });
     liveUsage(form, text, () => destinationFor(draft));
-    payload = () => ({ text: text.value });
+    const image = destinationFor(draft).provider === 'instagram' ? instagramImageField(form, 'edit-image-url', draft.imageUrl || '') : null;
+    payload = () => image ? { text: text.value, imageUrl: image.value.trim() || null } : { text: text.value };
   } else if (action === 'request_changes') {
     const note = textField(form, 'review-note', 'Review note', 500, { multiline: true });
     payload = () => ({ note: note.value });
@@ -664,21 +720,43 @@ function showAction(draft, action, name) {
       return { scheduledAt: time.toISOString() };
     };
   } else if (action === 'resolve') {
-    form.append(node('p', 'Check Buffer for this draft before recording the outcome.', 'subtle'));
-    const found = field(form, 'buffer-found', 'Buffer draft outcome', node('select'));
-    options(found, [['', 'Choose an outcome'], ['yes', 'Draft found'], ['no', 'Draft absent']]);
+    const direct = draft.status === 'publish_uncertain';
+    form.append(node('p', direct ? 'Check the public destination before recording the outcome.' :
+      'Check Buffer for this draft before recording the outcome.', 'subtle'));
+    const found = field(form, direct ? 'publish-found' : 'buffer-found', direct ? 'Public post outcome' : 'Buffer draft outcome', node('select'));
+    options(found, [['', 'Choose an outcome'], ['yes', direct ? 'Public post found' : 'Draft found'],
+      ['no', direct ? 'Public post absent' : 'Draft absent']]);
     found.required = true;
     payload = () => ({ found: found.value === 'yes' });
+  } else if (action === 'publish') {
+    const preview = node('div', null, 'publish-preview');
+    preview.append(node('strong', 'Post publicly now'),
+      node('p', destinationLabel(destinationFor(draft)), 'subtle'), node('p', draft.text, 'prose'));
+    if (draft.imageUrl) preview.append(node('p', 'Image URL · ' + draft.imageUrl, 'subtle'));
+    const label = node('label', null, 'check-row');
+    const confirm = node('input');
+    confirm.id = 'publish-confirm';
+    confirm.type = 'checkbox';
+    confirm.required = true;
+    label.append(confirm, node('span', 'I confirm this post may be published publicly now.'));
+    form.append(preview, label);
+    payload = () => confirm.checked ? { confirm: true } : null;
   } else if (action === 'handoff') {
     form.append(node('p', 'Confirm after copying or passing this draft to the person responsible for the channel.', 'subtle'));
   } else if (action === 'buffer') {
     form.append(node('p', 'Send a draft to the configured Buffer channel.', 'subtle'));
   }
   finish();
+  if (action === 'publish') {
+    const confirm = get('publish-confirm');
+    const submitButton = form.querySelector('.primary');
+    submitButton.disabled = true;
+    confirm.addEventListener('change', () => { submitButton.disabled = writing || !confirm.checked; });
+  }
 }
 
 function providerName(provider) {
-  return provider === 'buffer' ? 'Buffer' : 'Metricool';
+  return directAccounts[provider]?.[0] || (provider === 'buffer' ? 'Buffer' : 'Metricool');
 }
 
 function accountCapacity(account) {
@@ -717,7 +795,9 @@ function manageChannels(message = '') {
       const network = state.networks.find(({ id }) => id === destination.network);
       detail.append(node('strong', destinationLabel(destination)),
         node('p', [network?.name, destination.limit != null && destination.limit + ' ' + destination.unit,
-          destination.provider === 'buffer' && !destination.archived && !destination.canBuffer && 'Buffer unavailable']
+          destination.provider === 'buffer' && !destination.archived && !destination.canBuffer && 'Buffer unavailable',
+          isDirect(destination.provider) && !destination.archived &&
+            (destination.canPublish ? 'Public posting available' : 'Public posting unavailable')]
           .filter(Boolean).join(' · '), 'subtle'));
       row.append(detail);
       if (!destination.archived && !Object.hasOwn(channelGuidance, destination.id)) {
@@ -744,6 +824,7 @@ function manageChannels(message = '') {
     row.append(title, node('p', accountCapacity(account), 'subtle'), env);
     if (account.tokenSource === 'env') row.append(node('p', 'The environment token takes precedence over any saved token.', 'subtle'));
     if (account.tokenSource === 'file') row.append(node('p', 'Using a token saved on the server.', 'subtle'));
+    if (isDirect(account.provider)) row.append(node('p', directAccounts[account.provider][2], 'subtle'));
     if (account.provider === 'metricool') row.append(node('p', 'Metricool is for manual handoff. Discovery lists brands only.', 'subtle'));
     if (account.targets.length) {
       const details = node('details');
@@ -809,7 +890,8 @@ function openAccountForm() {
     });
   });
   const provider = field(form, 'account-provider', 'Provider', node('select'));
-  options(provider, [['buffer', 'Buffer'], ['metricool', 'Metricool · manual handoff']]);
+  options(provider, [['buffer', 'Buffer'], ['metricool', 'Metricool · manual handoff'],
+    ...Object.entries(directAccounts).map(([id, [name]]) => [id, name + ' · direct'])]);
   const id = textField(form, 'account-id', 'Account ID', 32);
   id.pattern = '[a-z](?:[a-z0-9]|-){0,31}';
   id.spellcheck = false;
@@ -826,18 +908,20 @@ function openAccountForm() {
     const buffer = provider.value === 'buffer';
     plan.hidden = plan.labels[0].hidden = !buffer;
     plan.disabled = !buffer;
-    remoteId.labels[0].textContent = buffer ? 'Buffer organization ID' : 'Metricool user ID';
-    remoteId.inputMode = buffer ? 'text' : 'numeric';
-    remoteId.maxLength = buffer ? 128 : 32;
-    if (buffer) remoteId.removeAttribute('pattern');
-    else remoteId.pattern = '[0-9]+';
+    const direct = directAccounts[provider.value];
+    const numeric = ['metricool', 'instagram', 'threads', 'facebook_page'].includes(provider.value);
+    remoteId.labels[0].textContent = direct?.[1] || (buffer ? 'Buffer organization ID' : 'Metricool user ID');
+    remoteId.inputMode = numeric ? 'numeric' : 'text';
+    remoteId.maxLength = provider.value === 'metricool' ? 32 : 253;
+    if (numeric) remoteId.pattern = '[0-9]+';
+    else remoteId.removeAttribute('pattern');
     const suffix = id.validity.patternMismatch || !id.value ? '<ACCOUNT_ID>' : id.value.toUpperCase().replaceAll('-', '_');
     const env = 'POSTBOX_' + provider.value.toUpperCase() + '_' + suffix;
     const tokenHint = state.settingsEnabled
       ? 'After saving, use Set token on the account or configure ' + env + ' on the server.'
       : 'Configure ' + env + ' on the server.';
     guidance.textContent = 'Use a lowercase account ID beginning with a letter. ' + tokenHint +
-      (buffer ? '' : ' Metricool supports manual handoff only.');
+      (direct ? ' ' + direct[2] : buffer ? '' : ' Metricool supports manual handoff only.');
   };
   provider.addEventListener('change', update);
   id.addEventListener('input', update);
@@ -851,6 +935,10 @@ function openDestinationForm() {
     const nameValue = name.value.trim();
     if (/^(x|twitter)$/i.test(nameValue)) {
       drawerError('Choose a destination name other than X or Twitter.');
+      return;
+    }
+    if (isDirect(account?.provider) && !target.value) {
+      drawerError('Discover and choose the verified target for this account.');
       return;
     }
     if (account?.provider === 'buffer' && !canMapBuffer(account)) {
@@ -884,27 +972,30 @@ function openDestinationForm() {
   const updateTargets = () => {
     const item = selectedAccount();
     const isBuffer = item?.provider === 'buffer';
-    const matching = item?.targets.filter((entry) => entry.network === (isBuffer ? network.value : null)) || [];
-    const matches = isBuffer ? matching.filter((entry) => !entry.assigned) : matching;
-    options(target, [['', isBuffer ? 'Choose a target' : 'No Metricool brand'], ...matches.map(({ id, name }) => [id, name])], target.value);
+    const direct = isDirect(item?.provider);
+    const verified = isBuffer || direct;
+    const matching = item?.targets.filter((entry) => entry.network === (verified ? network.value : null)) || [];
+    const matches = verified ? matching.filter((entry) => !entry.assigned) : matching;
+    options(target, [['', verified ? 'Choose a target' : 'No Metricool brand'], ...matches.map(({ id, name }) => [id, name])], target.value);
     target.labels[0].hidden = target.hidden = !item;
     target.disabled = !item;
-    target.required = isBuffer;
-    target.labels[0].textContent = isBuffer ? 'Discovered target' : 'Discovered Metricool brand (optional)';
+    target.required = verified;
+    target.labels[0].textContent = verified ? 'Discovered target' : 'Discovered Metricool brand (optional)';
     const selectedNetwork = state.networks.find(({ id }) => id === network.value);
     const unit = isBuffer ? selectedNetwork.bufferUnit ?? selectedNetwork.unit : selectedNetwork.unit;
     guidance.textContent = [
       selectedNetwork.limit == null ? 'No network limit.' : 'Network limit is ' + selectedNetwork.limit + ' ' + unit + '.',
       item && accountCapacity(item) + '.',
       item?.provider === 'metricool' && 'Manual handoff only.',
-      isBuffer && !matching.length && 'Discover matching targets from Channels before mapping this account.',
-      isBuffer && matching.length > 0 && !matches.length && 'All discovered targets for this network are already assigned.',
+      verified && !matching.length && 'Discover matching targets from Channels before mapping this account.',
+      verified && matching.length > 0 && !matches.length && 'All discovered targets for this network are already assigned.',
       isBuffer && item.plan === 'free' && item.count >= 3 && 'Archive a destination to free a slot.',
     ].filter(Boolean).join(' ');
   };
   const updateAccounts = () => {
     const selectedNetwork = state.networks.find(({ id }) => id === network.value);
-    const eligible = active.filter((item) => item.provider === 'metricool' || selectedNetwork.buffer);
+    const eligible = active.filter((item) => item.provider === 'metricool' ||
+      (item.provider === 'buffer' && selectedNetwork.buffer) || item.provider === selectedNetwork.id);
     options(account, [['', 'Manual · no account'], ...eligible.map((item) =>
       [item.id, item.name + ' · ' + providerName(item.provider)])], account.value);
     limit.max = String(Math.min(selectedNetwork.limit ?? 8000, 8000));
