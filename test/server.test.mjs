@@ -499,3 +499,188 @@ test('weighted links determine approval and Buffer eligibility without altering 
   }
   assert.equal(deliveries.length, 2);
 });
+
+test('publishes a due native draft only after explicit owner confirmation and reconciles uncertainty', async t => {
+  useTestToken(t, 'POSTBOX_ENABLE_PUBLISH', '1');
+  useTestToken(t, 'POSTBOX_INSTAGRAM_TEST_NATIVE', 'fixture-native-token');
+  const target = { id: '12345', name: 'Fictional profile', network: 'instagram' };
+  const entered = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const uncertainMessage = 'Meta did not confirm publication. Check the destination before trying again.';
+  const rejectedMessage = 'Meta did not accept the publish request. Check the account, permissions and post.';
+  const rejectedFallback = 'The provider rejected the post. Check the channel settings and draft.';
+  const uncertainFallback = 'The provider did not confirm publication. Check the account before retrying.';
+  const outcomes = [
+    { status: 'rejected', message: rejectedMessage },
+    { status: 'rejected', message: uncertainMessage },
+    { status: 'rejected', message: 'Raw error with fixture-native-token' },
+    { status: 'rejected', message: { detail: rejectedMessage } },
+    { status: 'rejected' },
+    { status: 'unknown', message: uncertainMessage },
+    { status: 'success', id: 'fixture-post-id' },
+  ];
+  let calls = 0;
+  const { api, idea, act, setTime, dbPath } = await fixture(t, undefined, async () => [target], {
+    publish: async request => {
+      calls++;
+      if (calls === 1) {
+        entered.resolve(request);
+        return complete.promise;
+      }
+      return outcomes.shift();
+    },
+  });
+
+  await api('accounts', { body: {
+    id: 'test-native', name: 'Fixture account', provider: 'instagram', remoteId: target.id,
+  } });
+  await api('accounts/test-native/discover', { body: {} });
+  const { channel } = await api('channels', { body: {
+    brandId: 'tide', name: 'Fixture destination', network: 'instagram', accountId: 'test-native', targetId: target.id,
+  } });
+  const item = await idea();
+  const body = { ideaId: item.id, channel: channel.id, text: 'A fictional caption' };
+  for (const imageUrl of [
+    'http://example.com/photo.jpg',
+    'https://127.0.0.1/photo.jpg',
+    'https://user@example.com/photo.jpg',
+    'https://example.com/photo.jpg#preview',
+    'https://example.com/photo.jpg#',
+  ]) {
+    await api('drafts', { status: 400, body: { ...body, imageUrl } });
+  }
+  const { draft: draftRow } = await api('drafts', { status: 201, body });
+  const review = await act(draftRow, 'submit');
+  await act(review, 'approve', {}, { status: 400 });
+  const imageUrl = 'https://example.com/photo?format=jpg';
+  const edited = await act(review, 'edit', { text: body.text, imageUrl });
+  assert.equal(edited.status, 'draft');
+  assert.equal(edited.imageUrl, imageUrl);
+  const ready = await act(await act(edited, 'submit'), 'approve');
+  const scheduledAt = '2026-03-09T06:30:00.000Z';
+  const originalSlot = await act(ready, 'schedule', { scheduledAt });
+  const replacementUrl = 'https://example.com/replacement?format=jpg';
+  await act(originalSlot, 'edit', { text: body.text, imageUrl: replacementUrl + '#preview' }, { status: 400 });
+  const revised = await act(originalSlot, 'edit', { text: body.text, imageUrl: replacementUrl });
+  assert.equal(revised.text, originalSlot.text);
+  assert.equal(revised.imageUrl, replacementUrl);
+  assert.equal(revised.status, 'draft');
+  assert.equal(revised.scheduledAt, null);
+  await act(revised, 'publish', { confirm: true }, { status: 403 });
+  const revisedReview = await act(revised, 'submit');
+  await act(revisedReview, 'publish', { confirm: true }, { status: 403 });
+  const reapproved = await act(revisedReview, 'approve');
+  assert.ok(reapproved.allowedActions.includes('publish'));
+  const slot = await act(reapproved, 'schedule', { scheduledAt });
+  await act(slot, 'publish', { confirm: true }, { status: 403 });
+  setTime(scheduledAt);
+  await act(slot, 'publish', { confirm: true }, { role: 'editor', status: 403 });
+  await act(slot, 'publish', { confirm: 'true' }, { status: 400 });
+  process.env.POSTBOX_ENABLE_PUBLISH = '0';
+  await act(slot, 'publish', { confirm: true }, { status: 403 });
+  process.env.POSTBOX_ENABLE_PUBLISH = '1';
+  assert.equal(calls, 0);
+
+  const publishDraft = draft => api(`drafts/${draft.id}/publish`, { body: { version: draft.version, confirm: true } });
+  const pending = publishDraft(slot);
+  try {
+    const request = await Promise.race([entered.promise, pending]);
+    assert.equal(request.imageUrl, replacementUrl);
+    assert.equal(request.draftId, slot.id);
+    assert.equal(request.version, slot.version + 1);
+    const publishing = (await api('state')).drafts[0];
+    assert.equal(publishing.status, 'publishing');
+    assert.deepEqual(publishing.allowedActions, []);
+    await act(slot, 'publish', { confirm: true }, { status: 409 });
+
+    const observer = new DatabaseSync(dbPath);
+    const recoveredPath = join(dbPath, '..', 'native-recovered.sqlite');
+    try {
+      observer.prepare('VACUUM INTO ?').run(recoveredPath);
+    } finally {
+      observer.close();
+    }
+    const recovered = await createApp({ dbPath: recoveredPath, config });
+    try {
+      const reader = new DatabaseSync(recoveredPath);
+      try {
+        const row = reader.prepare('SELECT status, version FROM drafts WHERE id = ?').get(slot.id);
+        assert.equal(row.status, 'publish_uncertain');
+        assert.equal(row.version, publishing.version + 1);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    complete.resolve({ status: 'uncertain', message: uncertainMessage });
+    await pending;
+  }
+
+  const { draft: uncertain, message } = await pending;
+  assert.equal(message, uncertainMessage);
+  assert.equal(uncertain.status, 'publish_uncertain');
+  assert.equal((await api('summary')).brands[0].uncertain, 1);
+  const restored = await act(uncertain, 'resolve', { found: false });
+  assert.equal(restored.status, 'scheduled');
+  let retry = restored;
+  for (const expected of [rejectedMessage, rejectedFallback, rejectedFallback, rejectedFallback, rejectedFallback]) {
+    const response = await publishDraft(retry);
+    assert.equal(response.message, expected);
+    assert.equal(response.draft.status, 'scheduled');
+    retry = response.draft;
+  }
+  const unknown = await publishDraft(retry);
+  assert.equal(unknown.message, uncertainFallback);
+  assert.equal(unknown.draft.status, 'publish_uncertain');
+  retry = await act(unknown.draft, 'resolve', { found: false });
+  const published = await act(retry, 'publish', { confirm: true });
+  assert.equal(published.status, 'published');
+  assert.equal(published.postId, 'fixture-post-id');
+  assert.equal(published.bufferId, null);
+  assert.deepEqual(published.allowedActions, []);
+  assert.equal((await api('summary')).brands[0].uncertain, 0);
+  assert.equal((await api('state')).activity[0].action, 'published');
+  assert.equal(calls, 8);
+});
+
+test('only owners can configure or run inference, which cannot mutate drafts', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'postbox-inference-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let calls = 0;
+  const { api, approved, stop, start } = await fixture(t, undefined, undefined, {
+    dataDir, admin: { claimed: () => true },
+    inferenceFetch: async () => {
+      calls++;
+      return Response.json({ choices: [{ message: { content: 'A shorter invitation.' } }] });
+    },
+  });
+  const before = await approved();
+  const profile = { name: 'Coastal studio', provider: 'openai', apiKey: 'test-only-credential', textModel: 'mock-copy' };
+  const saved = await api('inference/save', { body: profile });
+  assert.ok(!JSON.stringify(saved).includes(profile.apiKey));
+  const { id } = saved.profiles[0];
+  await stop();
+  await start();
+  const state = await api('state');
+  assert.deepEqual(state.inference, saved);
+  assert.ok(!JSON.stringify(state).includes(profile.apiKey));
+  assert.ok(!('inference' in await api('summary')));
+  const generation = { id, prompt: 'Shorten', kind: 'text', text: before.text };
+  for (const role of ['agent', 'reader', 'editor']) {
+    if (role !== 'reader') assert.ok(!('inference' in await api('state', { role })));
+    for (const [path, body] of [['save', profile], ['remove', { id }], ['generate', generation]]) {
+      await api('inference/' + path, { role, body, status: 403 });
+    }
+  }
+  const oversized = 'a'.repeat(65536);
+  await api('inference/save', { body: { ...profile, extra: oversized }, status: 413 });
+  await api('inference/generate', { body: { ...generation, kind: 'image', image: oversized }, status: 400 });
+  assert.equal(calls, 0);
+  assert.deepEqual(await api('inference/generate', { body: generation }), { text: 'A shorter invitation.' });
+  assert.equal(calls, 1);
+  assert.deepEqual((await api('state')).drafts, state.drafts);
+  assert.deepEqual((await api('inference/remove', { body: { id } })).profiles, []);
+  await api('inference/generate', { body: generation, status: 404 });
+});

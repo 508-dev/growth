@@ -1,17 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { publishMessage, validInstagramImage } from './native-policy.mjs';
+import { isNative, publishNative } from './native.mjs';
 import { openDatabase } from './database.mjs';
 import { readFederation } from './federation.mjs';
 import { sendBufferDraft } from './buffer.mjs';
 import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
+import { createInference } from './inference.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.js', ['assistant.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.css', ['assistant.css', 'text/css; charset=utf-8']],
+  ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
+  ['/calendar.css', ['calendar.css', 'text/css; charset=utf-8']],
   ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
@@ -48,7 +55,7 @@ function instant(value, key) {
   return canonical;
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 65536) {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'unsupported_media_type', 'Send application/json.');
   }
@@ -57,9 +64,9 @@ async function readJson(request) {
   // Keep the socket available for the error response when exiting early.
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 65536) {
+    if (size > maxBytes) {
       request.resume();
-      throw new HttpError(413, 'body_too_large', 'Request body exceeds 64 KiB.');
+      throw new HttpError(413, 'body_too_large', 'Request body exceeds ' + maxBytes / 1024 + ' KiB.');
     }
     chunks.push(chunk);
   }
@@ -80,7 +87,7 @@ function expired(row, now) {
 function actions(row, user, channel, now) {
   const owner = user.role === 'owner';
   if (user.role === 'agent') return [];
-  if (row.status === 'uncertain') return owner ? ['resolve'] : [];
+  if (['uncertain', 'publish_uncertain'].includes(row.status)) return owner ? ['resolve'] : [];
   if (!active.has(row.status)) return [];
   const result = owner ? ['archive'] : [];
   if (expired(row, now)) return result;
@@ -91,9 +98,27 @@ function actions(row, user, channel, now) {
   if (row.status === 'approved' || row.status === 'scheduled') {
     result.push('schedule');
     if (channel?.canBuffer && !channel.archived) result.push('buffer');
+    if (channel?.canPublish && isNative(channel.provider) && !channel.archived &&
+        process.env.POSTBOX_ENABLE_PUBLISH === '1' && (row.scheduledAt === null || row.scheduledAt <= now)) {
+      result.push('publish');
+    }
   }
   if (row.status === 'scheduled') result.push('handoff');
   return result;
+}
+
+function validateImageUrl(channel, value, required = false) {
+  const instagram = channel?.provider === 'instagram';
+  if (value == null) {
+    if (instagram && required) invalid('An HTTPS image URL is required for Instagram.');
+    return null;
+  }
+  if (!instagram) invalid('Image URLs are available only for direct Instagram drafts.');
+  const text = string(value, 'imageUrl', 2048);
+  if (!validInstagramImage(text)) {
+    invalid('Provide an HTTPS image URL with a public hostname and no fragment.');
+  }
+  return text;
 }
 
 function localDate(brand, instant) {
@@ -108,7 +133,9 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
+export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, dataDir,
+  inferenceFetch, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
+  const inference = admin && dataDir && createInference({ dir: dataDir, HttpError, fetchImpl: inferenceFetch });
   const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
   const sql = query => db.prepare(query);
@@ -124,6 +151,9 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
       const recovered = await sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
         WHERE status = 'sending' RETURNING id`).all(at);
       for (const { id } of recovered) await log(id, 'buffer_uncertain', 'System', at);
+      const interrupted = await sql(`UPDATE drafts SET status = 'publish_uncertain', version = version + 1, updatedAt = ?
+        WHERE status = 'publishing' RETURNING id`).all(at);
+      for (const { id } of interrupted) await log(id, 'publish_uncertain', 'System', at);
     });
   } catch (error) {
     await db.close();
@@ -165,8 +195,8 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     const gaps = [];
     const counts = user.brands.map(brand => {
       const rows = drafts.filter(draft => draft.brandId === brand.id);
-      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft'].includes(draft.status)
-        || (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
+      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft', 'published'].includes(draft.status)
+        || (!draft.expired && ['scheduled', 'sending', 'uncertain', 'publishing', 'publish_uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
       const today = new Date(`${localDate(brand, at)}T00:00:00.000Z`);
       let gapCount = 0;
       for (let day = 0; day < 7; day++, today.setUTCDate(today.getUTCDate() + 1)) {
@@ -180,7 +210,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         id: brand.id, name: brand.name, gaps: gapCount,
         due: rows.filter(row => row.due).length,
         review: rows.filter(row => !row.expired && row.status === 'review').length,
-        uncertain: rows.filter(row => row.status === 'uncertain').length,
+        uncertain: rows.filter(row => ['uncertain', 'publish_uncertain'].includes(row.status)).length,
       };
     });
     const base = { instanceId: config.instanceId, now: at };
@@ -205,7 +235,9 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         bufferChannels: channels.filter(channel => channel.canBuffer && !channel.archived).map(channel => channel.id),
       };
     });
-    const accounts = user.role === 'owner' ? { accounts: await catalog.accounts(), settingsEnabled: !!admin } : {};
+    const accounts = user.role === 'owner' ? {
+      accounts: await catalog.accounts(), settingsEnabled: !!admin, inference: inference?.info(),
+    } : {};
     return {
       ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
       ...accounts, ideas, drafts, activity, gaps,
@@ -244,18 +276,19 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
       const channel = (await catalog.channels(idea.brandId)).find(channel => channel.id === body.channel);
       if (!channel || channel.archived) invalid('Invalid or archived channel.');
       const text = string(body.text, 'text', 8000);
+      const imageUrl = validateImageUrl(channel, body.imageUrl);
       const id = randomUUID();
-      await sql(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
-        VALUES (?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, at);
+      await sql(`INSERT INTO drafts (id, ideaId, channel, text, imageUrl, status, version, updatedAt)
+        VALUES (?, ?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, imageUrl, at);
       await log(id, 'create', user.name, at);
       return { draft: await viewDraft(await getDraft(id), user, at) };
     });
   }
 
   async function save(row, user, at, action) {
-    const result = await sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, note = ?,
+    const result = await sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, postId = ?, imageUrl = ?, note = ?,
       version = version + 1, updatedAt = ? WHERE id = ? AND version = ?`)
-      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.note, at, row.id, row.version);
+      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.postId, row.imageUrl, row.note, at, row.id, row.version);
     if (!result.changes) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
     await log(row.id, action, user.name, at);
     return { draft: await viewDraft(await getDraft(row.id), user, at) };
@@ -272,7 +305,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     }
   }
 
-  function beforeBuffer(row) {
+  function beforeDelivery(row) {
     return row.scheduledAt === null ? 'approved' : 'scheduled';
   }
 
@@ -290,9 +323,11 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         throw new HttpError(403, 'action_forbidden', 'This action is unavailable for this draft.');
       }
 
+      let auditAction = action;
       switch (action) {
         case 'edit':
           row.text = string(body.text, 'text', 8000);
+          if (Object.hasOwn(body, 'imageUrl')) row.imageUrl = validateImageUrl(channel, body.imageUrl);
           row.status = 'draft';
           row.scheduledAt = null;
           break;
@@ -302,6 +337,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
           break;
         case 'approve':
           enforceTextLimit(channel, row.text);
+          validateImageUrl(channel, row.imageUrl, true);
           row.status = 'approved';
           break;
         case 'request_changes':
@@ -321,10 +357,26 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         case 'archive':
           row.status = 'archived';
           break;
-        case 'resolve':
+        case 'resolve': {
           if (typeof body.found !== 'boolean') invalid('Invalid found value.');
-          row.status = body.found ? 'buffer_draft' : beforeBuffer(row);
+          const native = row.status === 'publish_uncertain';
+          row.status = body.found ? (native ? 'published' : 'buffer_draft') : beforeDelivery(row);
+          auditAction = body.found ? 'resolve_found' : 'resolve_absent';
+          if (native) auditAction = 'publish_' + auditAction;
           break;
+        }
+        case 'publish': {
+          if (body.confirm !== true) invalid('Confirm publishing before continuing.');
+          enforceTextLimit(channel, row.text);
+          const imageUrl = validateImageUrl(channel, row.imageUrl, true);
+          const destination = await catalog.nativeDelivery(row.brandId, row.channel);
+          if (!destination || process.env.POSTBOX_ENABLE_PUBLISH !== '1') {
+            throw new HttpError(403, 'action_forbidden', 'Publishing is unavailable for this draft.');
+          }
+          delivery = { ...destination, text: row.text, imageUrl, draftId: row.id, version: row.version + 1 };
+          row.status = 'publishing';
+          break;
+        }
         case 'buffer': {
           enforceTextLimit(channel, row.text);
           const destination = await catalog.delivery(row.brandId, row.channel);
@@ -334,29 +386,40 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
           break;
         }
       }
-      const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
       return save(row, user, at, auditAction);
     });
     if (!delivery) return result;
 
+    const native = action === 'publish';
     let outcome;
     try {
-      outcome = await sendBuffer(delivery);
+      outcome = await (native ? publish(delivery) : sendBuffer(delivery));
     } catch {
       outcome = { status: 'uncertain' };
     }
 
     return db.transaction(async () => {
       const row = await getDraft(id);
-      if (row.status !== 'sending' || row.version !== result.draft.version) {
+      if (row.status !== (native ? 'publishing' : 'sending') || row.version !== result.draft.version) {
         throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
       }
       const rejected = outcome?.status === 'rejected';
+      if (native) {
+        if (outcome?.status === 'success' && typeof outcome.id === 'string' &&
+            /^[A-Za-z0-9._:/%~-]{1,512}$/.test(outcome.id) && !outcome.id.includes(delivery.token)) {
+          row.status = 'published';
+          row.postId = outcome.id;
+          return save(row, user, now(), 'published');
+        }
+        row.status = rejected ? beforeDelivery(row) : 'publish_uncertain';
+        const saved = await save(row, user, now(), rejected ? 'publish_rejected' : 'publish_uncertain');
+        return { ...saved, message: publishMessage(outcome, delivery.token) };
+      }
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';
         row.bufferId = outcome.id;
       } else {
-        row.status = rejected ? beforeBuffer(row) : 'uncertain';
+        row.status = rejected ? beforeDelivery(row) : 'uncertain';
       }
       const auditAction = rejected ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
       const saved = await save(row, user, now(), auditAction);
@@ -389,7 +452,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     if (request.method === 'GET' && staticFiles.has(path)) {
       const [file, mime] = staticFiles.get(path);
       const contents = await readFile(new URL(`./public/${file}`, import.meta.url));
-      response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+      response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
       response.setHeader('Content-Type', mime);
       response.end(contents);
       return;
@@ -419,6 +482,17 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     if (user.role === 'reader') throw new HttpError(403, 'forbidden', 'This token can access the summary only.');
     if (request.method === 'GET' && path === '/api/v1/state') return db.transaction(() => snapshot(user, false));
     if (request.method !== 'POST') missing();
+    if (path.startsWith('/api/v1/inference/')) {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Only the owner can use the assistant.');
+      if (!inference) missing();
+      if (path === '/api/v1/inference/save') return inference.save(await readJson(request));
+      if (path === '/api/v1/inference/remove') return inference.remove(await readJson(request));
+      if (path === '/api/v1/inference/generate') {
+        // One 6 MiB raster encoded as base64, plus the normal allowance for instructions.
+        return inference.generate(await readJson(request, 8 * 1024 * 1024 + 65536));
+      }
+      missing();
+    }
     if (path === '/api/v1/brands') {
       if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Brand management requires an owner.');
       if (!admin) missing();

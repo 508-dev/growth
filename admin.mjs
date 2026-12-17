@@ -1,3 +1,4 @@
+import { isNative } from './native.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -112,7 +113,7 @@ export function createAdmin({ dir, config, clock = Date.now }) {
   }
 
   function tokenPath(provider, id) {
-    if (!['buffer', 'metricool'].includes(provider) || typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(id)) {
+    if ((!['buffer', 'metricool'].includes(provider) && !isNative(provider)) || typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(id)) {
       throw new Error('Invalid provider account.');
     }
     return join(tokenDir, provider + '-' + id);

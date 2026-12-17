@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { discoverTargets, networks } from './buffer.mjs';
+import { discoverNative, isNative, validNativeId } from './native.mjs';
 
 const builtins = ['instagram', 'threads', 'facebook_page', 'linkedin', 'facebook_group', 'reddit', 'email'];
 const byNetwork = new Map(networks.map(network => [network.id, network]));
@@ -8,7 +9,7 @@ const tokenSuffix = ({ provider, id }) => `${provider}_${id.replaceAll('-', '_')
 const variable = account => `POSTBOX_${tokenSuffix(account)}`;
 
 // Only the owner can mutate this catalog. Provider credentials never enter SQLite.
-export function createCatalog({ db, config, admin, discover = discoverTargets, HttpError }) {
+export function createCatalog({ db, config, admin, discover, HttpError }) {
   const sql = query => db.prepare(query);
 
   function credentials(account) {
@@ -41,6 +42,17 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     return account;
   }
 
+  function verifiedTarget(row) {
+    const [target, ...extra] = JSON.parse(row.targets);
+    return extra.length === 0 && target?.id === row.targetId && target.network === row.network;
+  }
+
+  async function mappedNativeTargets(provider) {
+    const rows = await sql(`SELECT d.targetId FROM destinations d JOIN accounts a ON a.id=d.accountId
+      WHERE a.provider=? AND d.archived=0`).all(provider);
+    return new Set(rows.map(row => row.targetId));
+  }
+
   async function mappedBufferTargets() {
     const rows = await sql(`SELECT d.targetId FROM destinations d JOIN accounts a ON a.id=d.accountId
       WHERE a.provider='buffer' AND d.archived=0`).all();
@@ -52,13 +64,19 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     const assigned = await mappedBufferTargets();
     const rows = await sql(`SELECT a.*, (SELECT count(*) FROM destinations d
       WHERE d.accountId=a.id AND d.archived=0) AS count FROM accounts a ORDER BY a.rowid`).all();
+    const nativeAssignments = new Map();
+    for (const row of rows) {
+      if (isNative(row.provider) && !nativeAssignments.has(row.provider)) {
+        nativeAssignments.set(row.provider, await mappedNativeTargets(row.provider));
+      }
+    }
     return rows.map(row => {
       const { token, source } = credentials(row);
       return {
         ...row, archived: !!row.archived, env: variable(row),
         ready: !row.archived && !!token, tokenSource: source,
         targets: JSON.parse(row.targets).map(t => ({
-          ...t, assigned: row.provider === 'buffer' && assigned.has(t.id),
+          ...t, assigned: row.provider === 'buffer' ? assigned.has(t.id) : !!nativeAssignments.get(row.provider)?.has(t.id),
         })),
       };
     });
@@ -66,10 +84,11 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
 
   async function addAccount({ id, name, provider, plan, remoteId }) {
     if (typeof id !== 'string' || !slug.test(id)) invalid('Use a lowercase ID of up to 32 letters, numbers or hyphens.');
-    if (!['buffer', 'metricool'].includes(provider)) invalid('Choose Buffer or Metricool.');
+    const native = isNative(provider);
+    if (!native && !['buffer', 'metricool'].includes(provider)) invalid('Choose a supported provider.');
     if (provider === 'buffer' && !['free', 'paid'].includes(plan)) invalid('Select the Buffer plan.');
     const pattern = provider === 'buffer' ? /^[a-zA-Z0-9_-]{1,128}$/ : /^\d{1,32}$/;
-    if (typeof remoteId !== 'string' || !pattern.test(remoteId)) invalid('Invalid organization or user ID.');
+    if (typeof remoteId !== 'string' || !(native ? validNativeId(provider, remoteId) : pattern.test(remoteId))) invalid('Invalid organization or user ID.');
     const title = label(name);
     if (await sql(`SELECT 1 FROM accounts WHERE id=? OR
       (archived=0 AND provider=? AND (remoteId=? OR name=? COLLATE NOCASE))`).get(id, provider, remoteId, title)) {
@@ -95,11 +114,11 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
       return {
         id, name: byNetwork.get(id).name, network: id, provider, ...limits(id, provider),
         targetName: null, accountName: linked ? 'Default Buffer' : null, archived: false,
-        canBuffer: linked && !!process.env.BUFFER_TOKEN?.trim(),
+        canPublish: false, canBuffer: linked && !!process.env.BUFFER_TOKEN?.trim(),
       };
     });
     const targets = new Map();
-    const rows = await sql(`SELECT d.*, a.provider, a.name AS accountName, a.targets
+    const rows = await sql(`SELECT d.*, a.provider, a.name AS accountName, a.remoteId, a.targets
       FROM destinations d LEFT JOIN accounts a ON d.accountId=a.id
       WHERE d.brandId=? ORDER BY d.rowid`).all(brandId);
     for (const row of rows) {
@@ -115,6 +134,7 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
         id: row.id, name: row.name, network: row.network, maxBytes, limit: row.maxLength ?? limit, unit,
         provider: row.provider ?? 'manual', accountName: row.accountName, targetName: row.targetName,
         archived: !!row.archived, canBuffer,
+        canPublish: !!nativeCredentials(row),
       });
     }
     return result;
@@ -132,6 +152,24 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     return token ? { token, channelId: row.targetId, network: row.network } : null;
   }
 
+  function nativeCredentials(row) {
+    if (process.env.POSTBOX_ENABLE_PUBLISH !== '1' || row.archived ||
+        !isNative(row.provider) || row.provider !== row.network ||
+        !validNativeId(row.provider, row.remoteId) || !verifiedTarget(row)) return null;
+    return credentials({ provider: row.provider, id: row.accountId }).token || null;
+  }
+
+  async function nativeDelivery(brandId, id) {
+    const row = await sql(`SELECT d.*, a.provider, a.remoteId, a.targets
+      FROM destinations d JOIN accounts a ON d.accountId=a.id
+      WHERE d.brandId=? AND d.id=? AND d.archived=0 AND a.archived=0`).get(brandId, id);
+    if (!row) return null;
+    const token = nativeCredentials(row);
+    if (!token) return null;
+    const { provider, remoteId, targetId } = row;
+    return { provider, remoteId, token, targetId };
+  }
+
   async function addChannel({ brandId, network, name, accountId = null, targetId = null, limit = null }) {
     if (!findBrand(brandId)) invalid('Unknown brand.');
     const spec = byNetwork.get(network);
@@ -146,10 +184,19 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     }
     const account = accountId === null ? null : await getAccount(accountId);
     let targetName = null;
-    if (targetId !== null || account?.provider === 'buffer') {
+    if (targetId !== null || account?.provider === 'buffer' || isNative(account?.provider)) {
       const target = account && JSON.parse(account.targets).find(t => t.id === targetId);
       if (!target) invalid('Discover and select a target from this account first.');
       targetName = target.name;
+      if (isNative(account.provider)) {
+        if (account.provider !== network || target.network !== network ||
+            !verifiedTarget({ targets: account.targets, targetId, network })) {
+          invalid('Choose the matching verified native destination.');
+        }
+        if ((await mappedNativeTargets(account.provider)).has(targetId)) {
+          conflict('This native destination is already assigned.');
+        }
+      }
       if (account.provider === 'buffer') {
         if (!spec.buffer || target.network !== network) invalid('Choose the matching Buffer network.');
         if ((await mappedBufferTargets()).has(targetId)) {
@@ -177,7 +224,20 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     try {
       let targets;
       try {
-        targets = await discover({ provider: account.provider, remoteId: account.remoteId, token });
+        const native = isNative(account.provider);
+        const discoverAccount = discover ?? (native ? discoverNative : discoverTargets);
+        targets = await discoverAccount({ provider: account.provider, remoteId: account.remoteId, token });
+        if (native) {
+          const target = targets?.[0];
+          if (targets?.length !== 1 || target?.network !== account.provider ||
+              typeof target.name !== 'string' || !target.name.trim() ||
+              (account.provider === 'bluesky'
+                ? typeof target.id !== 'string' || !target.id.startsWith('did:')
+                : target.id !== account.remoteId)) {
+            throw new Error('Unexpected native target.');
+          }
+          targets = [{ id: target.id, name: target.name, network: target.network }];
+        }
       } catch {
         throw new HttpError(502, 'discovery_failed', 'Discovery failed. Check the account ID, permissions and provider limits.');
       }
@@ -203,8 +263,8 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
       if (!result.changes) throw new HttpError(404, 'not_found', 'Active account not found.');
       admin?.setToken(account.provider, id, null, HttpError);
     } else {
-      if (await sql("SELECT 1 FROM drafts WHERE channel=? AND status IN ('sending','uncertain')").get(id)) {
-        conflict('Resolve pending Buffer outcomes before archiving this destination.');
+      if (await sql("SELECT 1 FROM drafts WHERE channel=? AND status IN ('sending','uncertain','publishing','publish_uncertain')").get(id)) {
+        conflict('Resolve pending delivery outcomes before archiving this destination.');
       }
       if (!(await sql('UPDATE destinations SET archived=1 WHERE id=? AND archived=0').run(id)).changes) {
         throw new HttpError(404, 'not_found', 'Active destination not found.');
@@ -235,5 +295,5 @@ export function createCatalog({ db, config, admin, discover = discoverTargets, H
     });
   }
 
-  return { networks, accounts, channels, delivery, handle };
+  return { networks, accounts, channels, delivery, nativeDelivery, handle };
 }

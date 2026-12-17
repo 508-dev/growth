@@ -9,6 +9,12 @@
 !database.mjs
 !demo.mjs
 !federation.mjs
+!inference.mjs
+!inference-adapters.mjs
+!native.mjs
+!native-policy.mjs
+!native-meta.mjs
+!native-social.mjs
 !server.mjs
 !public/
 !public/**

@@ -59,6 +59,36 @@ test('SQLite serializes transactions, rolls back, and binds a database to an ins
   });
 });
 
+test('SQLite migrates legacy drafts in place and preserves native fields across reopen', async t => {
+  const dbPath = await sourcePath(t);
+  const legacy = await openDatabase({ dbPath, instanceId });
+  try {
+    await seed(legacy);
+    await legacy.exec('ALTER TABLE drafts DROP COLUMN imageUrl; ALTER TABLE drafts DROP COLUMN postId;');
+  } finally {
+    await legacy.close();
+  }
+
+  const migrated = await openDatabase({ dbPath, instanceId });
+  try {
+    const draft = await migrated.prepare('SELECT * FROM drafts WHERE id = ?').get('draft-1');
+    assert.equal(draft.text, 'Example');
+    assert.equal(draft.version, 1);
+    assert.equal(draft.imageUrl, null);
+    assert.equal(draft.postId, null);
+    await migrated.prepare('UPDATE drafts SET imageUrl = ?, postId = ? WHERE id = ?')
+      .run('https://example.invalid/sample.jpg', 'synthetic-post', 'draft-1');
+  } finally {
+    await migrated.close();
+  }
+
+  const reopened = await openDatabase({ dbPath, instanceId });
+  t.after(() => reopened.close());
+  const draft = await reopened.prepare('SELECT * FROM drafts WHERE id = ?').get('draft-1');
+  assert.equal(draft.imageUrl, 'https://example.invalid/sample.jpg');
+  assert.equal(draft.postId, 'synthetic-post');
+});
+
 test('PostgreSQL imports SQLite offline, preserves ordering and enforces session ownership', {
   skip: !databaseUrl && 'requires a blank ephemeral POSTBOX_TEST_DATABASE_URL',
   timeout: 45_000,
@@ -70,6 +100,9 @@ test('PostgreSQL imports SQLite offline, preserves ordering and enforces session
   const sqlite = await openDatabase({ dbPath, instanceId });
   try {
     await seed(sqlite);
+    await sqlite.prepare('UPDATE drafts SET imageUrl = ? WHERE id = ?')
+      .run('https://example.invalid/sample.jpg', 'draft-1');
+    await sqlite.exec('ALTER TABLE drafts DROP COLUMN postId');
   } finally {
     await sqlite.close();
   }
@@ -82,6 +115,9 @@ test('PostgreSQL imports SQLite offline, preserves ordering and enforces session
     name: StorageError.name, message: /session is already in use/,
   });
   await verifyQueries(db);
+  const draft = await db.prepare('SELECT * FROM drafts WHERE id = ?').get('draft-1');
+  assert.equal(draft.imageUrl, 'https://example.invalid/sample.jpg');
+  assert.equal(draft.postId, null);
   const result = await db.prepare('INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)')
     .run('draft-1', 'update', 'Example', '2026-01-01');
   assert.deepEqual(result, { changes: 1 });

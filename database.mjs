@@ -5,9 +5,10 @@ export class StorageError extends Error {
   name = 'StorageError';
 }
 
+const nativeDraftColumns = ['imageUrl', 'postId'];
 const tables = {
   ideas: 'id brandId title body source externalId expiresAt createdAt',
-  drafts: 'id ideaId channel text status version scheduledAt updatedAt bufferId note',
+  drafts: `id ideaId channel text status version scheduledAt updatedAt bufferId note ${nativeDraftColumns.join(' ')}`,
   activity: 'id draftId action actor at',
   accounts: 'id name provider plan remoteId archived targets',
   destinations: 'id name brandId network accountId targetId targetName maxLength archived',
@@ -30,7 +31,8 @@ function schema(postgres) {
       ${order}
       id TEXT PRIMARY KEY, ideaId TEXT NOT NULL REFERENCES ideas(id), channel TEXT NOT NULL,
       text TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL,
-      scheduledAt TEXT, updatedAt TEXT NOT NULL, bufferId TEXT, note TEXT
+      scheduledAt TEXT, updatedAt TEXT NOT NULL, bufferId TEXT, note TEXT,
+      imageUrl TEXT, postId TEXT
     );
     CREATE TABLE IF NOT EXISTS activity (
       id ${activityId}, draftId TEXT NOT NULL REFERENCES drafts(id),
@@ -234,6 +236,18 @@ export async function openDatabase({ dbPath, databaseUrl, instanceId, onDisconne
       } else if (existing.instanceId !== instanceId) {
         throw new StorageError('Postbox database belongs to a different instance.');
       }
+      if (databaseUrl) {
+        for (const column of nativeDraftColumns) {
+          await db.exec(`ALTER TABLE drafts ADD COLUMN IF NOT EXISTS ${column} TEXT`);
+        }
+      } else {
+        const existingColumns = await db.prepare('PRAGMA table_info(drafts)').all();
+        for (const column of nativeDraftColumns) {
+          if (!existingColumns.some(({ name }) => name.toLowerCase() === column.toLowerCase())) {
+            await db.exec(`ALTER TABLE drafts ADD COLUMN ${column} TEXT`);
+          }
+        }
+      }
     });
     markReady?.();
     return db;
@@ -269,7 +283,16 @@ export async function importSqlite({ dbPath, databaseUrl, instanceId }) {
           const order = table === 'activity' ? 'id' : 'rowid';
           const columns = table === 'activity' ? names.split(' ') : ['rowid', ...names.split(' ')];
           const list = columns.join(', ');
-          const select = source.prepare(`SELECT ${list} FROM ${table} ORDER BY ${order}`);
+          let projection = list;
+          if (table === 'drafts') {
+            const existing = new Set(source.prepare('PRAGMA table_info(drafts)').all()
+              .map(({ name }) => name.toLowerCase()));
+            projection = columns.map(column => {
+              if (!nativeDraftColumns.includes(column)) return column;
+              return existing.has(column.toLowerCase()) ? `${column} AS ${column}` : `NULL AS ${column}`;
+            }).join(', ');
+          }
+          const select = source.prepare(`SELECT ${projection} FROM ${table} ORDER BY ${order}`);
           select.setReadBigInts(true);
           const insert = db.prepare(`INSERT INTO ${table} (${list}) VALUES (${columns.map(() => '?').join(', ')})`);
           for (const row of select.iterate()) await insert.run(...columns.map(column => row[column]));
