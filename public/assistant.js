@@ -96,7 +96,7 @@ async function readImage(file) {
   return value;
 }
 
-export function mountAssistant({ form, input, destination, idea, info, api }) {
+export function mountAssistant({ form, input, destination, idea, info, api, onGuardChange }) {
   if (!info) return;
   const profiles = info.profiles || [];
   const panel = node('details', null, 'inference-box inference-composer');
@@ -107,7 +107,7 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
   panel.append(body);
   if (!profiles.length) {
     body.append(node('p', 'Add an inference profile in Settings to use the assistant.', 'subtle'));
-    return panel;
+    return;
   }
 
   const row = node('div', null, 'inference-grid');
@@ -161,12 +161,37 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
   body.append(preview, media);
 
   let pending = false;
+  let mounted = false;
   let lastImage;
+  let downloadUrl;
   let downloadStarted = false;
   let copyResult;
   let seededPrompt;
   let observedChannel;
   let copyVersion = 0;
+  const drawer = panel.closest('dialog');
+  const downloadObserver = new MutationObserver(() => {
+    if (!panel.isConnected) clearDownload();
+  });
+
+  function clearDownload() {
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = lastImage = undefined;
+    download.removeAttribute('href');
+    frame.replaceChildren();
+    media.hidden = true;
+    lastOption.disabled = true;
+    if (source.value === 'last') source.value = 'file';
+    downloadObserver.disconnect();
+    drawer?.removeEventListener('close', clearDownload);
+    if (mounted) onGuardChange?.();
+  }
+
+  function isDirty() {
+    const instruction = prompt.value.trim();
+    return pending || Boolean(copyResult || (lastImage && !downloadStarted) ||
+      (instruction && instruction !== seededPrompt?.trim()));
+  }
 
   function channel() {
     const current = destination();
@@ -216,6 +241,7 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
     }
     apply.disabled = pending || !copyResult || copyResult.version !== copyVersion ||
       copyResult.original !== input.value || copyResult.channel !== channel();
+    if (mounted) onGuardChange?.();
   }
 
   function setTask() {
@@ -303,12 +329,22 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
         }
         if (!isActive(panel)) return;
         if (snapshot.channel !== channel()) return report('The channel changed. Run the assistant again for the updated draft.', true);
+        const comma = result.image.indexOf(',');
+        const bytes = atob(result.image.slice(comma + 1));
+        const buffer = new Uint8Array(bytes.length);
+        for (let index = 0; index < bytes.length; index++) buffer[index] = bytes.charCodeAt(index);
+        const type = result.image.slice(5, comma - ';base64'.length);
+        const nextUrl = URL.createObjectURL(new Blob([buffer], { type }));
+        if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+        downloadUrl = nextUrl;
         dimensions.textContent = picture.naturalWidth + ' × ' + picture.naturalHeight + ' px';
         frame.replaceChildren(picture);
         lastImage = result.image;
         downloadStarted = false;
-        download.href = lastImage;
+        download.href = downloadUrl;
         download.download = 'postbox-image.' + extension;
+        downloadObserver.observe(document, { childList: true, subtree: true });
+        drawer?.addEventListener('close', clearDownload);
       } else {
         if (typeof result.text !== 'string' || !result.text.trim() || result.text.length > 8000) {
           throw new Error('The provider did not return draft copy within the 8,000-character limit.');
@@ -361,17 +397,22 @@ export function mountAssistant({ form, input, destination, idea, info, api }) {
       media.scrollIntoView({ block: 'start' });
     }
   }, { capture: true });
-  download.addEventListener('click', () => { downloadStarted = true; });
+  download.addEventListener('click', () => {
+    if (!downloadUrl) return;
+    downloadStarted = true;
+    onGuardChange?.();
+  });
   panel.addEventListener('toggle', checkDraft);
   operation.addEventListener('change', setTask);
   profile.addEventListener('change', sync);
   prompt.addEventListener('input', sync);
   source.addEventListener('change', sync);
   setTask();
-  return panel;
+  mounted = true;
+  return { isDirty, isPending: () => pending };
 }
 
-export function mountSettings({ context, info, api, onChange }) {
+export function mountSettings({ context, info, api, onChange, onGuardChange }) {
   if (!info) return;
   const section = node('section', null, 'inference-box inference-settings inference-stack');
   section.id = 'inference-settings';
@@ -390,6 +431,8 @@ export function mountSettings({ context, info, api, onChange }) {
 
   const gateways = info.gateways || [];
   let pending = false;
+  let mounted = false;
+  let initialFields;
   let editing;
   let removing;
 
@@ -416,6 +459,13 @@ export function mountSettings({ context, info, api, onChange }) {
   const modelHelp = node('p', null, 'subtle');
   modelHelp.id = 'inference-model-help';
   editor.append(modelHelp);
+  const inline = field(editor, 'inference-inline', 'Request base64 output explicitly');
+  inline.type = 'checkbox';
+  inline.parentElement.classList.add('inference-checkbox');
+  const inlineHelp = node('p', 'Enable if your gateway returns URLs. Leave off for GPT Image.', 'subtle');
+  inlineHelp.id = 'inference-inline-help';
+  inline.setAttribute('aria-describedby', inlineHelp.id);
+  editor.append(inlineHelp);
   const key = field(editor, 'inference-key', 'API key');
   key.type = 'password';
   key.autocomplete = 'new-password';
@@ -427,7 +477,11 @@ export function mountSettings({ context, info, api, onChange }) {
   const save = button('inference-save', 'Save profile', saveProfile, true);
   const cancel = button('inference-cancel', 'Cancel', reset);
   editorActions.append(save, cancel);
-  editor.append(keyHelp, editorActions);
+  editor.append(keyHelp);
+  const clearKey = field(editor, 'inference-clear-key', 'Clear stored API key');
+  clearKey.type = 'checkbox';
+  clearKey.parentElement.classList.add('inference-checkbox');
+  editor.append(editorActions);
   const confirmationText = node('p');
   const confirmationActions = node('div', null, 'inference-actions');
   const remove = button('inference-confirm-remove', 'Remove profile', () => {
@@ -488,13 +542,17 @@ export function mountSettings({ context, info, api, onChange }) {
       : 'Use model IDs from your provider. Leave a model blank to disable that capability.';
     keyHelp.textContent = editing ? 'Leave blank to keep the stored key.' : preset.gateway
       ? 'Optional, depending on how your gateway is configured.' : 'Required by this provider.';
-    name.disabled = textModel.disabled = imageModel.disabled = key.disabled = pending;
+    inlineHelp.hidden = inline.parentElement.hidden = !preset.gateway || !imageModel.value.trim();
+    clearKey.parentElement.hidden = !preset.gateway || !editing;
+    key.disabled = pending || clearKey.checked;
+    name.disabled = textModel.disabled = imageModel.disabled = inline.disabled = clearKey.disabled = pending;
     provider.disabled = gateway.disabled = pending || Boolean(editing);
     save.disabled = pending || (preset.gateway && !gateway.value);
     remove.disabled = cancel.disabled = cancelRemove.disabled = pending;
     const busy = pending || !editor.hidden || !confirmation.hidden;
     add.disabled = busy;
     for (const control of profiles.querySelectorAll('button')) control.disabled = busy;
+    if (mounted) onGuardChange?.();
   }
 
   function setPreset({ defaults = false } = {}) {
@@ -512,7 +570,6 @@ export function mountSettings({ context, info, api, onChange }) {
       textModel.value = preset.text || '';
       imageModel.value = preset.image || '';
     }
-    sync();
   }
 
   function editProfile(entry) {
@@ -524,19 +581,37 @@ export function mountSettings({ context, info, api, onChange }) {
     textModel.value = entry?.textModel || '';
     imageModel.value = entry?.imageModel || '';
     key.value = '';
+    clearKey.checked = false;
+    inline.checked = entry?.explicitBase64 === true;
     setPreset({ defaults: !entry });
+    initialFields = JSON.stringify(profileFields());
     report();
+    sync();
     name.focus();
   }
 
-  function saveProfile() {
-    const preset = providers[provider.value];
+  function profileFields() {
     const payload = {
       name: name.value.trim(),
       provider: provider.value,
       textModel: textModel.value.trim(),
       imageModel: provider.value === 'anthropic' ? '' : imageModel.value.trim(),
     };
+    if (providers[provider.value].gateway) {
+      payload.baseUrl = gateway.value;
+      payload.explicitBase64 = Boolean(payload.imageModel && inline.checked);
+    }
+    return payload;
+  }
+
+  function isDirty() {
+    return pending || (!editor.hidden &&
+      (Boolean(key.value.trim() || clearKey.checked) || JSON.stringify(profileFields()) !== initialFields));
+  }
+
+  function saveProfile() {
+    const preset = providers[provider.value];
+    const payload = profileFields();
     if (!payload.name) {
       name.focus();
       return report('Enter a profile name.', true);
@@ -546,8 +621,8 @@ export function mountSettings({ context, info, api, onChange }) {
       return report('Enter at least one model ID.', true);
     }
     if (editing) payload.id = editing.id;
-    if (preset.gateway) payload.baseUrl = gateway.value;
-    if (key.value.trim()) payload.apiKey = key.value.trim();
+    if (editing && preset.gateway && clearKey.checked) payload.apiKey = '';
+    else if (key.value.trim()) payload.apiKey = key.value.trim();
     if (!editing && !preset.gateway && !payload.apiKey) {
       key.focus();
       return report('Enter an API key for this provider.', true);
@@ -560,25 +635,32 @@ export function mountSettings({ context, info, api, onChange }) {
     pending = true;
     sync();
     report(path.endsWith('/save') ? 'Saving profile…' : 'Removing profile…');
+    let next;
     try {
-      const next = await api(path, payload);
+      next = await api(path, payload);
       key.value = '';
-      if (isActive(section)) onChange(next);
+      editor.hidden = confirmation.hidden = true;
     } catch (error) {
       if (isActive(section)) report(error.message || 'The profile could not be updated.', true);
     } finally {
       pending = false;
       sync();
     }
+    if (next && isActive(section)) onChange(next);
   }
 
   provider.addEventListener('change', () => {
     key.value = '';
+    inline.checked = false;
     setPreset({ defaults: true });
+    sync();
   });
   gateway.addEventListener('change', () => {
     key.value = '';
     sync();
+  });
+  editor.addEventListener('input', (event) => {
+    if (event.target instanceof HTMLInputElement) sync();
   });
   editor.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing && event.target instanceof HTMLInputElement) {
@@ -587,5 +669,6 @@ export function mountSettings({ context, info, api, onChange }) {
     }
   });
   sync();
-  return section;
+  mounted = true;
+  return { isDirty, isPending: () => pending };
 }
