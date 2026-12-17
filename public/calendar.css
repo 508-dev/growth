@@ -1,0 +1,48 @@
+.week-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  margin-bottom: .75rem;
+}
+
+.week-navigation button {
+  padding: .35rem .65rem;
+  font-size: .85rem;
+}
+
+@media (min-width: 1051px) {
+  #agenda.agenda { grid-template-columns: repeat(var(--agenda-days, 7), minmax(0, 1fr)); }
+}
+
+.reminders button[aria-pressed="true"] {
+  border-color: currentColor;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.queue-destination {
+  font-size: .84rem;
+  font-weight: 700;
+}
+
+.queue-snippet {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.4;
+}
+
+.schedule-occurrence:not([hidden]) {
+  display: grid;
+  gap: .4rem;
+}
+
+.schedule-preview {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.schedule-preview:empty { display: none; }
+
+#scheduled-at { min-width: 0; }

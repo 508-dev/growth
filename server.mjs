@@ -1,15 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
+import { publishMessage, validInstagramImage } from './native-policy.mjs';
+import { isNative, publishNative } from './native.mjs';
+import { openDatabase } from './database.mjs';
+import { readFederation } from './federation.mjs';
 import { sendBufferDraft } from './buffer.mjs';
 import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
+import { createInference } from './inference.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/postbox.svg', ['postbox.svg', 'image/svg+xml; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.js', ['assistant.js', 'text/javascript; charset=utf-8']],
+  ['/assistant.css', ['assistant.css', 'text/css; charset=utf-8']],
+  ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
+  ['/calendar.css', ['calendar.css', 'text/css; charset=utf-8']],
   ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
@@ -46,7 +55,7 @@ function instant(value, key) {
   return canonical;
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 65536) {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'unsupported_media_type', 'Send application/json.');
   }
@@ -55,9 +64,9 @@ async function readJson(request) {
   // Keep the socket available for the error response when exiting early.
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 65536) {
+    if (size > maxBytes) {
       request.resume();
-      throw new HttpError(413, 'body_too_large', 'Request body exceeds 64 KiB.');
+      throw new HttpError(413, 'body_too_large', 'Request body exceeds ' + maxBytes / 1024 + ' KiB.');
     }
     chunks.push(chunk);
   }
@@ -71,29 +80,6 @@ async function readJson(request) {
   return body;
 }
 
-function initialize(db) {
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS ideas (
-      id TEXT PRIMARY KEY, brandId TEXT NOT NULL, title TEXT NOT NULL, body TEXT,
-      source TEXT, externalId TEXT, expiresAt TEXT, createdAt TEXT NOT NULL,
-      UNIQUE (brandId, source, externalId)
-    );
-    CREATE TABLE IF NOT EXISTS drafts (
-      id TEXT PRIMARY KEY, ideaId TEXT NOT NULL REFERENCES ideas(id), channel TEXT NOT NULL,
-      text TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL,
-      scheduledAt TEXT, updatedAt TEXT NOT NULL, bufferId TEXT, note TEXT
-    );
-    CREATE TABLE IF NOT EXISTS activity (
-      id INTEGER PRIMARY KEY, draftId TEXT NOT NULL REFERENCES drafts(id),
-      action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS drafts_idea ON drafts(ideaId);
-  `);
-}
-
 function expired(row, now) {
   return row.expiresAt !== null && row.expiresAt <= now;
 }
@@ -101,7 +87,7 @@ function expired(row, now) {
 function actions(row, user, channel, now) {
   const owner = user.role === 'owner';
   if (user.role === 'agent') return [];
-  if (row.status === 'uncertain') return owner ? ['resolve'] : [];
+  if (['uncertain', 'publish_uncertain'].includes(row.status)) return owner ? ['resolve'] : [];
   if (!active.has(row.status)) return [];
   const result = owner ? ['archive'] : [];
   if (expired(row, now)) return result;
@@ -112,12 +98,33 @@ function actions(row, user, channel, now) {
   if (row.status === 'approved' || row.status === 'scheduled') {
     result.push('schedule');
     if (channel?.canBuffer && !channel.archived) result.push('buffer');
+    if (channel?.canPublish && isNative(channel.provider) && !channel.archived &&
+        process.env.POSTBOX_ENABLE_PUBLISH === '1' && (row.scheduledAt === null || row.scheduledAt <= now)) {
+      result.push('publish');
+    }
   }
   if (row.status === 'scheduled') result.push('handoff');
   return result;
 }
 
-function localDate(formatter, instant) {
+function validateImageUrl(channel, value, required = false) {
+  const instagram = channel?.provider === 'instagram';
+  if (value == null) {
+    if (instagram && required) invalid('An HTTPS image URL is required for Instagram.');
+    return null;
+  }
+  if (!instagram) invalid('Image URLs are available only for direct Instagram drafts.');
+  const text = string(value, 'imageUrl', 2048);
+  if (!validInstagramImage(text)) {
+    invalid('Provide an HTTPS image URL with a public hostname and no fragment.');
+  }
+  return text;
+}
+
+function localDate(brand, instant) {
+  const formatter = new Intl.DateTimeFormat('en', {
+    timeZone: brand.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+  });
   const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map(({ type, value }) => [type, value]));
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
@@ -126,44 +133,30 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
-  const formatters = new Map(config.brands.map(brand => [brand.id, new Intl.DateTimeFormat('en', {
-    timeZone: brand.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-  })]));
-  const users = new Map(config.users.map(user => [user.tokenHash, {
-    ...user,
-    brands: config.brands.filter(brand => user.role === 'owner' || user.brandIds.includes(brand.id)),
-  }]));
-  const db = new DatabaseSync(dbPath);
+export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, dataDir,
+  inferenceFetch, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
+  const inference = admin && dataDir && createInference({ dir: dataDir, HttpError, fetchImpl: inferenceFetch });
+  const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
-  const sql = (query) => db.prepare(query);
-  const transaction = (work) => {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = work();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  };
+  const sql = query => db.prepare(query);
   const log = (id, action, actor, at) => sql(
     'INSERT INTO activity (draftId, action, actor, at) VALUES (?, ?, ?, ?)',
   ).run(id, action, actor, at);
 
   let catalog;
   try {
-    initialize(db);
-    catalog = createCatalog({ db, config, discover, HttpError });
-    transaction(() => {
+    catalog = createCatalog({ db, config, admin, discover, HttpError });
+    await db.transaction(async () => {
       const at = now();
-      const recovered = sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
+      const recovered = await sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
         WHERE status = 'sending' RETURNING id`).all(at);
-      for (const { id } of recovered) log(id, 'buffer_uncertain', 'System', at);
+      for (const { id } of recovered) await log(id, 'buffer_uncertain', 'System', at);
+      const interrupted = await sql(`UPDATE drafts SET status = 'publish_uncertain', version = version + 1, updatedAt = ?
+        WHERE status = 'publishing' RETURNING id`).all(at);
+      for (const { id } of interrupted) await log(id, 'publish_uncertain', 'System', at);
     });
   } catch (error) {
-    db.close();
+    await db.close();
     throw error;
   }
 
@@ -176,7 +169,8 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     return brand;
   }
 
-  function viewDraft(row, user, at, channels = catalog.channels(row.brandId)) {
+  async function viewDraft(row, user, at, channels) {
+    channels ??= await catalog.channels(row.brandId);
     const { expiresAt, ...draft } = row;
     const brand = brandFor(user, draft.brandId);
     const isExpired = expired({ expiresAt }, at);
@@ -185,23 +179,25 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
       expired: isExpired,
       due: !isExpired && draft.status === 'scheduled' && draft.scheduledAt <= at,
       allowedActions: actions(row, user, channels.find(channel => channel.id === row.channel), at),
-      scheduledDate: draft.scheduledAt ? localDate(formatters.get(brand.id), draft.scheduledAt) : null,
+      scheduledDate: draft.scheduledAt ? localDate(brand, draft.scheduledAt) : null,
     };
   }
 
-  function snapshot(user, summary) {
+  async function snapshot(user, summary) {
     const at = now();
     const brandIds = user.brands.map(brand => brand.id);
     const placeholders = brandIds.map(() => '?').join(',') || 'NULL';
-    const channelsByBrand = new Map(brandIds.map(id => [id, catalog.channels(id)]));
-    const drafts = sql(`${joinedDrafts} WHERE i.brandId IN (${placeholders})
-      ORDER BY d.updatedAt DESC, d.rowid DESC`).all(...brandIds).map(row => viewDraft(row, user, at, channelsByBrand.get(row.brandId)));
+    const channelsByBrand = new Map();
+    for (const id of brandIds) channelsByBrand.set(id, await catalog.channels(id));
+    const rows = await sql(`${joinedDrafts} WHERE i.brandId IN (${placeholders})
+      ORDER BY d.updatedAt DESC, d.rowid DESC`).all(...brandIds);
+    const drafts = await Promise.all(rows.map(row => viewDraft(row, user, at, channelsByBrand.get(row.brandId))));
     const gaps = [];
     const counts = user.brands.map(brand => {
       const rows = drafts.filter(draft => draft.brandId === brand.id);
-      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft'].includes(draft.status)
-        || (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
-      const today = new Date(`${localDate(formatters.get(brand.id), at)}T00:00:00.000Z`);
+      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft', 'published'].includes(draft.status)
+        || (!draft.expired && ['scheduled', 'sending', 'uncertain', 'publishing', 'publish_uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
+      const today = new Date(`${localDate(brand, at)}T00:00:00.000Z`);
       let gapCount = 0;
       for (let day = 0; day < 7; day++, today.setUTCDate(today.getUTCDate() + 1)) {
         const date = today.toISOString().slice(0, 10);
@@ -214,15 +210,16 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
         id: brand.id, name: brand.name, gaps: gapCount,
         due: rows.filter(row => row.due).length,
         review: rows.filter(row => !row.expired && row.status === 'review').length,
-        uncertain: rows.filter(row => row.status === 'uncertain').length,
+        uncertain: rows.filter(row => ['uncertain', 'publish_uncertain'].includes(row.status)).length,
       };
     });
     const base = { instanceId: config.instanceId, now: at };
     if (summary) return { ...base, brands: counts };
 
-    const ideas = sql(`SELECT * FROM ideas WHERE brandId IN (${placeholders})
-      ORDER BY createdAt DESC, rowid DESC`).all(...brandIds).map(row => viewIdea(row, at));
-    const activity = sql(`
+    const ideaRows = await sql(`SELECT * FROM ideas WHERE brandId IN (${placeholders})
+      ORDER BY createdAt DESC, rowid DESC`).all(...brandIds);
+    const ideas = ideaRows.map(row => viewIdea(row, at));
+    const activity = await sql(`
       WITH ranked AS (
         SELECT a.*, ROW_NUMBER() OVER (PARTITION BY i.brandId ORDER BY a.id DESC) AS rank
         FROM activity a
@@ -238,7 +235,9 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
         bufferChannels: channels.filter(channel => channel.canBuffer && !channel.archived).map(channel => channel.id),
       };
     });
-    const accounts = user.role === 'owner' ? { accounts: catalog.accounts() } : {};
+    const accounts = user.role === 'owner' ? {
+      accounts: await catalog.accounts(), settingsEnabled: !!admin, inference: inference?.info(),
+    } : {};
     return {
       ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
       ...accounts, ideas, drafts, activity, gaps,
@@ -253,45 +252,46 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     const externalId = body.externalId == null ? null : string(body.externalId, 'externalId', 500);
     if ((source === null) !== (externalId === null)) invalid('Supply source and externalId together.');
     const expiresAt = body.expiresAt == null ? null : instant(body.expiresAt, 'expiresAt');
-    return transaction(() => {
+    return db.transaction(async () => {
       const at = now();
       if (source !== null) {
-        const existing = sql('SELECT * FROM ideas WHERE brandId = ? AND source = ? AND externalId = ?')
+        const existing = await sql('SELECT * FROM ideas WHERE brandId = ? AND source = ? AND externalId = ?')
           .get(brand.id, source, externalId);
         if (existing) return { idea: viewIdea(existing, at), duplicate: true };
       }
       const row = { id: randomUUID(), brandId: brand.id, title, body: content, source, externalId, expiresAt, createdAt: at };
-      sql('INSERT INTO ideas (id, brandId, title, body, source, externalId, expiresAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      await sql('INSERT INTO ideas (id, brandId, title, body, source, externalId, expiresAt, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(row.id, brand.id, title, content, source, externalId, expiresAt, at);
       return { idea: viewIdea(row, at), duplicate: false };
     });
   }
 
   function createDraft(user, body) {
-    return transaction(() => {
-      const idea = sql('SELECT * FROM ideas WHERE id = ?').get(string(body.ideaId, 'ideaId', 100));
+    return db.transaction(async () => {
+      const idea = await sql('SELECT * FROM ideas WHERE id = ?').get(string(body.ideaId, 'ideaId', 100));
       if (!idea) missing();
       brandFor(user, idea.brandId);
       const at = now();
       if (expired(idea, at)) throw new HttpError(409, 'expired', 'This idea has expired.');
-      const channel = catalog.channels(idea.brandId).find(channel => channel.id === body.channel);
+      const channel = (await catalog.channels(idea.brandId)).find(channel => channel.id === body.channel);
       if (!channel || channel.archived) invalid('Invalid or archived channel.');
       const text = string(body.text, 'text', 8000);
+      const imageUrl = validateImageUrl(channel, body.imageUrl);
       const id = randomUUID();
-      sql(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
-        VALUES (?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, at);
-      log(id, 'create', user.name, at);
-      return { draft: viewDraft(getDraft(id), user, at) };
+      await sql(`INSERT INTO drafts (id, ideaId, channel, text, imageUrl, status, version, updatedAt)
+        VALUES (?, ?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, imageUrl, at);
+      await log(id, 'create', user.name, at);
+      return { draft: await viewDraft(await getDraft(id), user, at) };
     });
   }
 
-  function save(row, user, at, action) {
-    const result = sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, note = ?,
+  async function save(row, user, at, action) {
+    const result = await sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, postId = ?, imageUrl = ?, note = ?,
       version = version + 1, updatedAt = ? WHERE id = ? AND version = ?`)
-      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.note, at, row.id, row.version);
+      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.postId, row.imageUrl, row.note, at, row.id, row.version);
     if (!result.changes) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
-    log(row.id, action, user.name, at);
-    return { draft: viewDraft(getDraft(row.id), user, at) };
+    await log(row.id, action, user.name, at);
+    return { draft: await viewDraft(await getDraft(row.id), user, at) };
   }
 
   function enforceTextLimit(channel, text) {
@@ -305,17 +305,17 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     }
   }
 
-  function beforeBuffer(row) {
+  function beforeDelivery(row) {
     return row.scheduledAt === null ? 'approved' : 'scheduled';
   }
 
   async function changeDraft(user, id, action, body) {
     let delivery;
-    const result = transaction(() => {
-      const row = getDraft(id);
+    const result = await db.transaction(async () => {
+      const row = await getDraft(id);
       if (!row) missing();
       brandFor(user, row.brandId);
-      const channel = catalog.channels(row.brandId).find(channel => channel.id === row.channel);
+      const channel = (await catalog.channels(row.brandId)).find(channel => channel.id === row.channel);
       const at = now();
       if (!Number.isSafeInteger(body.version) || body.version < 1) invalid('Invalid version.');
       if (row.version !== body.version) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
@@ -323,9 +323,11 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
         throw new HttpError(403, 'action_forbidden', 'This action is unavailable for this draft.');
       }
 
+      let auditAction = action;
       switch (action) {
         case 'edit':
           row.text = string(body.text, 'text', 8000);
+          if (Object.hasOwn(body, 'imageUrl')) row.imageUrl = validateImageUrl(channel, body.imageUrl);
           row.status = 'draft';
           row.scheduledAt = null;
           break;
@@ -335,6 +337,7 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
           break;
         case 'approve':
           enforceTextLimit(channel, row.text);
+          validateImageUrl(channel, row.imageUrl, true);
           row.status = 'approved';
           break;
         case 'request_changes':
@@ -354,45 +357,72 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
         case 'archive':
           row.status = 'archived';
           break;
-        case 'resolve':
+        case 'resolve': {
           if (typeof body.found !== 'boolean') invalid('Invalid found value.');
-          row.status = body.found ? 'buffer_draft' : beforeBuffer(row);
+          const native = row.status === 'publish_uncertain';
+          row.status = body.found ? (native ? 'published' : 'buffer_draft') : beforeDelivery(row);
+          auditAction = body.found ? 'resolve_found' : 'resolve_absent';
+          if (native) auditAction = 'publish_' + auditAction;
           break;
+        }
+        case 'publish': {
+          if (body.confirm !== true) invalid('Confirm publishing before continuing.');
+          enforceTextLimit(channel, row.text);
+          const imageUrl = validateImageUrl(channel, row.imageUrl, true);
+          const destination = await catalog.nativeDelivery(row.brandId, row.channel);
+          if (!destination || process.env.POSTBOX_ENABLE_PUBLISH !== '1') {
+            throw new HttpError(403, 'action_forbidden', 'Publishing is unavailable for this draft.');
+          }
+          delivery = { ...destination, text: row.text, imageUrl, draftId: row.id, version: row.version + 1 };
+          row.status = 'publishing';
+          break;
+        }
         case 'buffer': {
           enforceTextLimit(channel, row.text);
-          const destination = catalog.delivery(row.brandId, row.channel);
+          const destination = await catalog.delivery(row.brandId, row.channel);
           if (!destination) throw new HttpError(403, 'action_forbidden', 'Buffer is unavailable for this draft.');
           delivery = { ...destination, text: row.text };
           row.status = 'sending';
           break;
         }
       }
-      const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
       return save(row, user, at, auditAction);
     });
     if (!delivery) return result;
 
+    const native = action === 'publish';
     let outcome;
     try {
-      outcome = await sendBuffer(delivery);
+      outcome = await (native ? publish(delivery) : sendBuffer(delivery));
     } catch {
       outcome = { status: 'uncertain' };
     }
 
-    return transaction(() => {
-      const row = getDraft(id);
-      if (row.status !== 'sending' || row.version !== result.draft.version) {
+    return db.transaction(async () => {
+      const row = await getDraft(id);
+      if (row.status !== (native ? 'publishing' : 'sending') || row.version !== result.draft.version) {
         throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
       }
       const rejected = outcome?.status === 'rejected';
+      if (native) {
+        if (outcome?.status === 'success' && typeof outcome.id === 'string' &&
+            /^[A-Za-z0-9._:/%~-]{1,512}$/.test(outcome.id) && !outcome.id.includes(delivery.token)) {
+          row.status = 'published';
+          row.postId = outcome.id;
+          return save(row, user, now(), 'published');
+        }
+        row.status = rejected ? beforeDelivery(row) : 'publish_uncertain';
+        const saved = await save(row, user, now(), rejected ? 'publish_rejected' : 'publish_uncertain');
+        return { ...saved, message: publishMessage(outcome, delivery.token) };
+      }
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';
         row.bufferId = outcome.id;
       } else {
-        row.status = rejected ? beforeBuffer(row) : 'uncertain';
+        row.status = rejected ? beforeDelivery(row) : 'uncertain';
       }
       const auditAction = rejected ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
-      const saved = save(row, user, now(), auditAction);
+      const saved = await save(row, user, now(), auditAction);
       if (row.status === 'buffer_draft') return saved;
 
       // The adapter returns fixed user-facing messages for these outcomes.
@@ -406,9 +436,13 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
 
   function authenticate(request) {
     const match = /^Bearer ([^\s]{1,1024})$/i.exec(request.headers.authorization ?? '');
-    const user = match && users.get(createHash('sha256').update(match[1]).digest('hex'));
+    const hash = match && createHash('sha256').update(match[1]).digest('hex');
+    const user = hash && config.users.find(user => user.tokenHash === hash);
     if (!user) throw new HttpError(401, 'unauthorized', 'A valid bearer token is required.');
-    return user;
+    return {
+      ...user,
+      brands: config.brands.filter(brand => user.role === 'owner' || user.brandIds.includes(brand.id)),
+    };
   }
 
   async function route(request, response) {
@@ -418,28 +452,63 @@ export function createApp({ dbPath, config, clock = () => new Date(), sendBuffer
     if (request.method === 'GET' && staticFiles.has(path)) {
       const [file, mime] = staticFiles.get(path);
       const contents = await readFile(new URL(`./public/${file}`, import.meta.url));
-      response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+      response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
       response.setHeader('Content-Type', mime);
       response.end(contents);
       return;
     }
     if (!path.startsWith('/api/v1/')) missing();
+    if (request.method === 'GET' && path === '/api/v1/health') {
+      await sql('SELECT 1').get();
+      return { ok: true };
+    }
+    if (request.method === 'GET' && path === '/api/v1/setup/status') {
+      return { required: !!admin && !admin.claimed() };
+    }
+    if (request.method === 'POST' && path === '/api/v1/setup') {
+      if (!admin) missing();
+      if (admin.claimed()) throw new HttpError(409, 'already_claimed', 'This instance is already set up.');
+      const body = await readJson(request);
+      if (admin.claimed()) throw new HttpError(409, 'already_claimed', 'This instance is already set up.');
+      return admin.setup(body, HttpError);
+    }
+    if (admin && !admin.claimed()) throw new HttpError(403, 'setup_required', 'Set up this instance first.');
     const user = authenticate(request);
-    if (request.method === 'GET' && path === '/api/v1/summary') return snapshot(user, true);
+    if (request.method === 'GET' && path === '/api/v1/federation') {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Federation requires an owner.');
+      return readFederation();
+    }
+    if (request.method === 'GET' && path === '/api/v1/summary') return db.transaction(() => snapshot(user, true));
     if (user.role === 'reader') throw new HttpError(403, 'forbidden', 'This token can access the summary only.');
-    if (request.method === 'GET' && path === '/api/v1/state') return snapshot(user, false);
+    if (request.method === 'GET' && path === '/api/v1/state') return db.transaction(() => snapshot(user, false));
     if (request.method !== 'POST') missing();
+    if (path.startsWith('/api/v1/inference/')) {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Only the owner can use the assistant.');
+      if (!inference) missing();
+      if (path === '/api/v1/inference/save') return inference.save(await readJson(request));
+      if (path === '/api/v1/inference/remove') return inference.remove(await readJson(request));
+      if (path === '/api/v1/inference/generate') {
+        // One 6 MiB raster encoded as base64, plus the normal allowance for instructions.
+        return inference.generate(await readJson(request, 8 * 1024 * 1024 + 65536));
+      }
+      missing();
+    }
+    if (path === '/api/v1/brands') {
+      if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Brand management requires an owner.');
+      if (!admin) missing();
+      return admin.saveBrand(await readJson(request), HttpError);
+    }
     if (/^\/api\/v1\/(?:accounts|channels)(?:\/|$)/.test(path)) {
       if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Catalog management requires an owner.');
       return catalog.handle(path, await readJson(request));
     }
     if (path === '/api/v1/ideas') {
-      const result = createIdea(user, await readJson(request));
+      const result = await createIdea(user, await readJson(request));
       response.statusCode = result.duplicate ? 200 : 201;
       return result;
     }
     if (path === '/api/v1/drafts') {
-      const result = createDraft(user, await readJson(request));
+      const result = await createDraft(user, await readJson(request));
       response.statusCode = 201;
       return result;
     }

@@ -1,5 +1,5 @@
 {
-  "name": "growth-editorial",
+  "name": "postbox",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -7,9 +7,14 @@
   "scripts": {
     "start": "node cli.mjs serve",
     "test": "node --test test/*.test.mjs",
-    "test:browser": "node --test browser/workflow.mjs"
+    "test:browser": "node --test browser/workflow.mjs",
+    "test:postgres": "node scripts/check-postgres.mjs",
+    "test:compose": "node scripts/check-compose.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.58.2"
+  },
+  "dependencies": {
+    "pg": "8.16.3"
   }
 }

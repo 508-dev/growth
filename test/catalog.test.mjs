@@ -4,17 +4,22 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createAdmin } from '../admin.mjs';
 import { demoBrands, newInstance, provision } from '../config.mjs';
 import { createApp } from '../server.mjs';
 
-async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'growth-catalog-'));
+async function fixture(t, admin, discoverFixture) {
+  const dir = await mkdtemp(join(tmpdir(), 'postbox-catalog-'));
   const dbPath = join(dir, 'catalog.sqlite');
   const config = newInstance(demoBrands);
   const owner = provision(config, 'owner', 'owner', []);
   const editor = provision(config, 'editor', 'editor', ['fern']);
+  if (typeof admin === 'function') admin = admin({ dir, config });
   const sent = [];
-  const discover = async ({ remoteId, provider }) => {
+  const discoveredTokens = [];
+  const discover = async ({ remoteId, provider, token }) => {
+    discoveredTokens.push(token);
+    if (discoverFixture) return discoverFixture({ provider, remoteId });
     if (provider === 'metricool') return [{ id: '42', name: 'Studio', network: null }];
     return Array.from({ length: 4 }, (_, i) => ({
       id: remoteId + i, name: 'Feed ' + i, network: 'threads',
@@ -27,13 +32,13 @@ async function fixture(t) {
   let app;
   async function start() {
     if (app) await stop();
-    app = createApp({ dbPath, config, discover, sendBuffer });
+    app = await createApp({ dbPath, config, admin, discover, sendBuffer });
     app.server.listen(0, '127.0.0.1');
     await once(app.server, 'listening');
   }
   async function stop() {
     await new Promise(resolve => app.server.close(resolve));
-    app.close();
+    await app.close();
   }
   t.after(async () => {
     await stop();
@@ -62,7 +67,7 @@ async function fixture(t) {
     });
     await api('accounts/' + id + '/discover', {});
   };
-  return { api, editor, account, sent, restart: start };
+  return { api, editor, account, sent, discoveredTokens, restart: start };
 }
 
 test('owner manages unlimited named destinations without changing scoped API access', async t => {
@@ -132,4 +137,190 @@ test('Buffer quotas span brands per account, bindings persist and approval gates
   const archived = (await api('state')).brands[0].channels.find(c => c.id === channel.id);
   assert.equal(archived.archived, true);
   assert.equal(archived.canBuffer, false);
+});
+
+for (const provider of ['buffer', 'metricool']) {
+  test(`Postbox account token takes precedence for ${provider} and blank disables the legacy fallback`, async t => {
+    const { api, discoveredTokens, sent } = await fixture(t);
+    const suffix = provider.toUpperCase() + '_TOKEN_COMPAT';
+    const preferred = 'POSTBOX_' + suffix;
+    const legacy = 'GROWTH_' + suffix;
+    for (const key of [preferred, legacy]) {
+      const prior = process.env[key];
+      t.after(() => {
+        if (prior === undefined) delete process.env[key];
+        else process.env[key] = prior;
+      });
+      delete process.env[key];
+    }
+
+    const id = 'token-compat';
+    const { account } = await api('accounts', {
+      id, name: 'Fixture account', provider, plan: 'free', remoteId: provider === 'buffer' ? 'org-fixture' : '123',
+    });
+    assert.equal(account.env, preferred);
+    assert.equal(account.ready, false);
+
+    const discover = status => api(`accounts/${id}/discover`, {}, status);
+    const state = () => api('state');
+    process.env[legacy] = '  fixture-old  ';
+    await discover(200);
+    assert.equal((await state()).accounts[0].ready, true);
+
+    let channel;
+    if (provider === 'buffer') {
+      ({ channel } = await api('channels', {
+        brandId: 'tide', network: 'threads', name: 'Fixture feed', accountId: id, targetId: 'org-fixture0',
+      }));
+      assert.equal(channel.canBuffer, true);
+    }
+
+    process.env[preferred] = '  ';
+    await discover(400);
+    const disabled = await state();
+    assert.equal(disabled.accounts[0].ready, false);
+    if (channel) assert.equal(disabled.brands[0].channels.find(item => item.id === channel.id).canBuffer, false);
+
+    process.env[preferred] = '  fixture-new  ';
+    await discover(200);
+    delete process.env[legacy];
+    await discover(200);
+    const enabled = await state();
+    assert.equal(enabled.accounts[0].ready, true);
+    assert.deepEqual(discoveredTokens, ['fixture-old', 'fixture-new', 'fixture-new']);
+    if (channel) {
+      assert.equal(enabled.brands[0].channels.find(item => item.id === channel.id).canBuffer, true);
+      const { idea } = await api('ideas', { brandId: 'tide', title: 'Fixture idea' }, 201);
+      let { draft } = await api('drafts', { ideaId: idea.id, channel: channel.id, text: 'Fixture draft' }, 201);
+      for (const action of ['submit', 'approve', 'buffer']) {
+        ({ draft } = await api(`drafts/${draft.id}/${action}`, { version: draft.version }));
+      }
+      assert.equal(draft.status, 'buffer_draft');
+      assert.equal(sent[0].token, 'fixture-new');
+    }
+  });
+}
+
+test('owner manages file tokens and environment variables take precedence even when blank', async t => {
+  const tokens = new Map();
+  const admin = {
+    claimed: () => true,
+    getToken: (provider, id) => tokens.get(`${provider}/${id}`),
+    setToken(provider, id, token) {
+      const key = `${provider}/${id}`;
+      if (token === null) tokens.delete(key);
+      else tokens.set(key, token.trim());
+    },
+  };
+  const { api, editor, discoveredTokens } = await fixture(t, admin);
+  const id = 'file-token-fixture';
+  const endpoint = `accounts/${id}/token`;
+  const { account } = await api('accounts', {
+    id, name: 'Fixture account', provider: 'buffer', plan: 'free', remoteId: 'fixture-org',
+  });
+  const legacy = account.env.replace(/^POSTBOX_/, 'GROWTH_');
+  for (const key of [account.env, legacy]) {
+    const previous = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const accountState = async () => (await api('state')).accounts.find(item => item.id === id);
+  assert.equal((await accountState()).tokenSource, null);
+  await api(endpoint, { token: 'fixture-file' }, 403, editor);
+  await api(endpoint, { token: 42 }, 400);
+  assert.deepEqual(await api(endpoint, { token: ' fixture-file ' }), { ok: true });
+  assert.equal((await accountState()).tokenSource, 'file');
+  assert.equal((await accountState()).ready, true);
+  assert.ok(!JSON.stringify(await accountState()).includes('fixture-file'));
+  await api(`accounts/${id}/discover`, {});
+
+  process.env[legacy] = ' fixture-legacy ';
+  assert.equal((await accountState()).tokenSource, 'env');
+  await api(endpoint, { token: null }, 409);
+  await api(`accounts/${id}/discover`, {});
+  process.env[account.env] = '';
+  const disabled = await accountState();
+  assert.equal(disabled.tokenSource, 'env');
+  assert.equal(disabled.ready, false);
+  await api(endpoint, { token: 'fixture-replace' }, 409);
+  await api(`accounts/${id}/discover`, {}, 400);
+  assert.deepEqual(discoveredTokens, ['fixture-file', 'fixture-legacy']);
+
+  delete process.env[account.env];
+  delete process.env[legacy];
+  assert.equal((await accountState()).tokenSource, 'file');
+  await api(endpoint, { token: null });
+  assert.equal((await accountState()).tokenSource, null);
+  await api(endpoint, { token: 'fixture-file' });
+  const { channel } = await api('channels', {
+    brandId: 'tide', name: 'Fixture destination', network: 'threads', accountId: id, targetId: 'fixture-org0',
+  });
+  process.env[account.env] = 'fixture-override';
+  await api(`accounts/${id}/archive`, {}, 403, editor);
+  await api(`accounts/${id}/archive`, {}, 409);
+  assert.equal(tokens.get(`buffer/${id}`), 'fixture-file');
+  assert.equal((await accountState()).archived, false);
+  await api(`channels/${channel.id}/archive`, {});
+  await api(`accounts/${id}/archive`, {});
+  assert.equal(tokens.has(`buffer/${id}`), false);
+  assert.equal(process.env[account.env], 'fixture-override');
+  assert.equal((await accountState()).archived, true);
+  await api(endpoint, { token: 'fixture-file' }, 404);
+});
+
+test('native destinations require verification, reject duplicate bindings, and stay pinned after DID changes', async t => {
+  let did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+  let verified = false;
+  for (const name of ['POSTBOX_ENABLE_PUBLISH', 'POSTBOX_BLUESKY_NATIVE_ONE', 'GROWTH_BLUESKY_NATIVE_ONE',
+    'POSTBOX_BLUESKY_NATIVE_TWO', 'GROWTH_BLUESKY_NATIVE_TWO']) {
+    const previous = process.env[name];
+    delete process.env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const { api, editor } = await fixture(t, createAdmin, ({ provider }) =>
+    verified ? [{ id: did, name: 'Fixture feed', network: provider }] : []);
+  const setup = (id, remoteId, status = 200) => api('accounts', {
+    id, remoteId, name: id, provider: 'bluesky',
+  }, status);
+
+  await setup('native-invalid', '@fixture.test', 400);
+  await setup('native-one', 'fixture.test');
+  await api('accounts/native-one/token', { token: 'fixture-native-token' });
+  await api('accounts/native-one/discover', {}, 502);
+  const bind = (body, status = 200) => api('channels', {
+    brandId: 'tide', name: 'Native fixture', network: 'bluesky', accountId: 'native-one', targetId: did, ...body,
+  }, status);
+  await bind({}, 400);
+  verified = true;
+  await api('accounts/native-one/discover', {}, 403, editor);
+  await api('accounts/native-one/discover', {});
+  await bind({ network: 'threads' }, 400);
+  const { channel } = await bind({});
+  assert.equal(channel.provider, 'bluesky');
+  assert.equal(channel.targetName, 'Fixture feed');
+  assert.equal(channel.canBuffer, false);
+  assert.equal(channel.canPublish, false);
+
+  process.env.POSTBOX_ENABLE_PUBLISH = '1';
+  const channelState = async () => (await api('state')).brands[0].channels.find(item => item.id === channel.id);
+  assert.equal((await channelState()).canPublish, true);
+  await setup('native-two', 'second.test');
+  await api('accounts/native-two/token', { token: 'fixture-second-token' });
+  await api('accounts/native-two/discover', {});
+  await bind({ brandId: 'fern', accountId: 'native-two' }, 409);
+  const state = await api('state');
+  assert.equal(state.accounts[1].targets[0].assigned, true);
+  assert.ok(!JSON.stringify(state).includes('fixture-native-token'));
+
+  did = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+  await api('accounts/native-one/discover', {});
+  assert.equal((await channelState()).canPublish, false);
+  await api(`channels/${channel.id}/archive`, {});
+  assert.equal((await channelState()).canPublish, false);
 });
