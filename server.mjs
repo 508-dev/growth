@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
+import { isNative, publishNative } from './native.mjs';
 import { openDatabase } from './database.mjs';
 import { readFederation } from './federation.mjs';
 import { sendBufferDraft } from './buffer.mjs';
@@ -80,7 +82,7 @@ function expired(row, now) {
 function actions(row, user, channel, now) {
   const owner = user.role === 'owner';
   if (user.role === 'agent') return [];
-  if (row.status === 'uncertain') return owner ? ['resolve'] : [];
+  if (['uncertain', 'publish_uncertain'].includes(row.status)) return owner ? ['resolve'] : [];
   if (!active.has(row.status)) return [];
   const result = owner ? ['archive'] : [];
   if (expired(row, now)) return result;
@@ -91,9 +93,31 @@ function actions(row, user, channel, now) {
   if (row.status === 'approved' || row.status === 'scheduled') {
     result.push('schedule');
     if (channel?.canBuffer && !channel.archived) result.push('buffer');
+    if (channel?.canPublish && isNative(channel.provider) && !channel.archived &&
+        process.env.POSTBOX_ENABLE_PUBLISH === '1' && (row.scheduledAt === null || row.scheduledAt <= now)) {
+      result.push('publish');
+    }
   }
   if (row.status === 'scheduled') result.push('handoff');
   return result;
+}
+
+function validateImageUrl(channel, value, required = false) {
+  const instagram = channel?.provider === 'instagram';
+  if (value == null) {
+    if (instagram && required) invalid('An HTTPS image URL is required for Instagram.');
+    return null;
+  }
+  if (!instagram) invalid('Image URLs are available only for direct Instagram drafts.');
+  const text = string(value, 'imageUrl', 2048);
+  const url = /^https:\/\/[^/]/i.test(text) && !/[\s\\]/u.test(text) ? URL.parse(text) : null;
+  const host = url?.hostname.replace(/\.$/, '');
+  if (!url || url.username || url.password || text.split('/')[2].includes('@') ||
+      !host.includes('.') || isIP(host) || /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/.test(host) ||
+      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    invalid('Provide an HTTPS image URL with a public hostname.');
+  }
+  return text;
 }
 
 function localDate(brand, instant) {
@@ -108,7 +132,7 @@ function viewIdea(row, now) {
   return { ...row, expired: expired(row, now) };
 }
 
-export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, discover }) {
+export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
   const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
   const sql = query => db.prepare(query);
@@ -124,6 +148,9 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
       const recovered = await sql(`UPDATE drafts SET status = 'uncertain', version = version + 1, updatedAt = ?
         WHERE status = 'sending' RETURNING id`).all(at);
       for (const { id } of recovered) await log(id, 'buffer_uncertain', 'System', at);
+      const interrupted = await sql(`UPDATE drafts SET status = 'publish_uncertain', version = version + 1, updatedAt = ?
+        WHERE status = 'publishing' RETURNING id`).all(at);
+      for (const { id } of interrupted) await log(id, 'publish_uncertain', 'System', at);
     });
   } catch (error) {
     await db.close();
@@ -165,8 +192,8 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     const gaps = [];
     const counts = user.brands.map(brand => {
       const rows = drafts.filter(draft => draft.brandId === brand.id);
-      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft'].includes(draft.status)
-        || (!draft.expired && ['scheduled', 'sending', 'uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
+      const filled = new Set(rows.filter(draft => ['handed_off', 'buffer_draft', 'published'].includes(draft.status)
+        || (!draft.expired && ['scheduled', 'sending', 'uncertain', 'publishing', 'publish_uncertain'].includes(draft.status))).map(draft => draft.scheduledDate));
       const today = new Date(`${localDate(brand, at)}T00:00:00.000Z`);
       let gapCount = 0;
       for (let day = 0; day < 7; day++, today.setUTCDate(today.getUTCDate() + 1)) {
@@ -180,7 +207,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         id: brand.id, name: brand.name, gaps: gapCount,
         due: rows.filter(row => row.due).length,
         review: rows.filter(row => !row.expired && row.status === 'review').length,
-        uncertain: rows.filter(row => row.status === 'uncertain').length,
+        uncertain: rows.filter(row => ['uncertain', 'publish_uncertain'].includes(row.status)).length,
       };
     });
     const base = { instanceId: config.instanceId, now: at };
@@ -244,18 +271,19 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
       const channel = (await catalog.channels(idea.brandId)).find(channel => channel.id === body.channel);
       if (!channel || channel.archived) invalid('Invalid or archived channel.');
       const text = string(body.text, 'text', 8000);
+      const imageUrl = validateImageUrl(channel, body.imageUrl);
       const id = randomUUID();
-      await sql(`INSERT INTO drafts (id, ideaId, channel, text, status, version, updatedAt)
-        VALUES (?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, at);
+      await sql(`INSERT INTO drafts (id, ideaId, channel, text, imageUrl, status, version, updatedAt)
+        VALUES (?, ?, ?, ?, ?, 'draft', 1, ?)`).run(id, idea.id, body.channel, text, imageUrl, at);
       await log(id, 'create', user.name, at);
       return { draft: await viewDraft(await getDraft(id), user, at) };
     });
   }
 
   async function save(row, user, at, action) {
-    const result = await sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, note = ?,
+    const result = await sql(`UPDATE drafts SET status = ?, text = ?, scheduledAt = ?, bufferId = ?, postId = ?, imageUrl = ?, note = ?,
       version = version + 1, updatedAt = ? WHERE id = ? AND version = ?`)
-      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.note, at, row.id, row.version);
+      .run(row.status, row.text, row.scheduledAt, row.bufferId, row.postId, row.imageUrl, row.note, at, row.id, row.version);
     if (!result.changes) throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
     await log(row.id, action, user.name, at);
     return { draft: await viewDraft(await getDraft(row.id), user, at) };
@@ -272,7 +300,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     }
   }
 
-  function beforeBuffer(row) {
+  function beforeDelivery(row) {
     return row.scheduledAt === null ? 'approved' : 'scheduled';
   }
 
@@ -290,9 +318,11 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         throw new HttpError(403, 'action_forbidden', 'This action is unavailable for this draft.');
       }
 
+      let auditAction = action;
       switch (action) {
         case 'edit':
           row.text = string(body.text, 'text', 8000);
+          if (Object.hasOwn(body, 'imageUrl')) row.imageUrl = validateImageUrl(channel, body.imageUrl);
           row.status = 'draft';
           row.scheduledAt = null;
           break;
@@ -302,6 +332,7 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
           break;
         case 'approve':
           enforceTextLimit(channel, row.text);
+          validateImageUrl(channel, row.imageUrl, true);
           row.status = 'approved';
           break;
         case 'request_changes':
@@ -321,10 +352,26 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
         case 'archive':
           row.status = 'archived';
           break;
-        case 'resolve':
+        case 'resolve': {
           if (typeof body.found !== 'boolean') invalid('Invalid found value.');
-          row.status = body.found ? 'buffer_draft' : beforeBuffer(row);
+          const native = row.status === 'publish_uncertain';
+          row.status = body.found ? (native ? 'published' : 'buffer_draft') : beforeDelivery(row);
+          auditAction = body.found ? 'resolve_found' : 'resolve_absent';
+          if (native) auditAction = 'publish_' + auditAction;
           break;
+        }
+        case 'publish': {
+          if (body.confirm !== true) invalid('Confirm publishing before continuing.');
+          enforceTextLimit(channel, row.text);
+          const imageUrl = validateImageUrl(channel, row.imageUrl, true);
+          const destination = await catalog.nativeDelivery(row.brandId, row.channel);
+          if (!destination || process.env.POSTBOX_ENABLE_PUBLISH !== '1') {
+            throw new HttpError(403, 'action_forbidden', 'Publishing is unavailable for this draft.');
+          }
+          delivery = { ...destination, text: row.text, imageUrl, draftId: row.id, version: row.version + 1 };
+          row.status = 'publishing';
+          break;
+        }
         case 'buffer': {
           enforceTextLimit(channel, row.text);
           const destination = await catalog.delivery(row.brandId, row.channel);
@@ -334,29 +381,42 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
           break;
         }
       }
-      const auditAction = action === 'resolve' ? (body.found ? 'resolve_found' : 'resolve_absent') : action;
       return save(row, user, at, auditAction);
     });
     if (!delivery) return result;
 
+    const native = action === 'publish';
     let outcome;
     try {
-      outcome = await sendBuffer(delivery);
+      outcome = await (native ? publish(delivery) : sendBuffer(delivery));
     } catch {
       outcome = { status: 'uncertain' };
     }
 
     return db.transaction(async () => {
       const row = await getDraft(id);
-      if (row.status !== 'sending' || row.version !== result.draft.version) {
+      if (row.status !== (native ? 'publishing' : 'sending') || row.version !== result.draft.version) {
         throw new HttpError(409, 'revision_conflict', 'The draft changed. Refresh and try again.');
       }
       const rejected = outcome?.status === 'rejected';
+      if (native) {
+        if (outcome?.status === 'success' && typeof outcome.id === 'string' &&
+            /^[A-Za-z0-9._:/%~-]{1,512}$/.test(outcome.id) && !outcome.id.includes(delivery.token)) {
+          row.status = 'published';
+          row.postId = outcome.id;
+          return save(row, user, now(), 'published');
+        }
+        row.status = rejected ? beforeDelivery(row) : 'publish_uncertain';
+        const saved = await save(row, user, now(), rejected ? 'publish_rejected' : 'publish_uncertain');
+        return { ...saved, message: rejected
+          ? 'The provider rejected the post. Check the channel settings and draft.'
+          : 'The provider did not confirm publication. Check the account before retrying.' };
+      }
       if (outcome?.status === 'success' && typeof outcome.id === 'string' && outcome.id) {
         row.status = 'buffer_draft';
         row.bufferId = outcome.id;
       } else {
-        row.status = rejected ? beforeBuffer(row) : 'uncertain';
+        row.status = rejected ? beforeDelivery(row) : 'uncertain';
       }
       const auditAction = rejected ? 'buffer_rejected' : row.status === 'uncertain' ? 'buffer_uncertain' : 'buffer_draft';
       const saved = await save(row, user, now(), auditAction);

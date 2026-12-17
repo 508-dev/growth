@@ -499,3 +499,103 @@ test('weighted links determine approval and Buffer eligibility without altering 
   }
   assert.equal(deliveries.length, 2);
 });
+
+test('publishes a due native draft only after explicit owner confirmation and reconciles uncertainty', async t => {
+  useTestToken(t, 'POSTBOX_ENABLE_PUBLISH', '1');
+  useTestToken(t, 'POSTBOX_INSTAGRAM_TEST_NATIVE', 'fixture-native-token');
+  const target = { id: '12345', name: 'Fictional profile', network: 'instagram' };
+  const entered = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  let calls = 0;
+  const { api, idea, act, setTime, dbPath } = await fixture(t, undefined, async () => [target], {
+    publish: async request => {
+      calls++;
+      if (calls === 1) {
+        entered.resolve(request);
+        return complete.promise;
+      }
+      return { status: 'success', id: 'fixture-post-id' };
+    },
+  });
+
+  await api('accounts', { body: {
+    id: 'test-native', name: 'Fixture account', provider: 'instagram', remoteId: target.id,
+  } });
+  await api('accounts/test-native/discover', { body: {} });
+  const { channel } = await api('channels', { body: {
+    brandId: 'tide', name: 'Fixture destination', network: 'instagram', accountId: 'test-native', targetId: target.id,
+  } });
+  const item = await idea();
+  const body = { ideaId: item.id, channel: channel.id, text: 'A fictional caption' };
+  for (const imageUrl of ['http://example.com/photo.jpg', 'https://127.0.0.1/photo.jpg', 'https://user@example.com/photo.jpg']) {
+    await api('drafts', { status: 400, body: { ...body, imageUrl } });
+  }
+  const { draft: draftRow } = await api('drafts', { status: 201, body });
+  const review = await act(draftRow, 'submit');
+  await act(review, 'approve', {}, { status: 400 });
+  const imageUrl = 'https://example.com/photo?format=jpg';
+  const edited = await act(review, 'edit', { text: body.text, imageUrl });
+  assert.equal(edited.status, 'draft');
+  assert.equal(edited.imageUrl, imageUrl);
+  const ready = await act(await act(edited, 'submit'), 'approve');
+  const scheduledAt = '2026-03-09T06:30:00.000Z';
+  const slot = await act(ready, 'schedule', { scheduledAt });
+  await act(slot, 'publish', { confirm: true }, { status: 403 });
+  setTime(scheduledAt);
+  await act(slot, 'publish', { confirm: true }, { role: 'editor', status: 403 });
+  await act(slot, 'publish', { confirm: 'true' }, { status: 400 });
+  process.env.POSTBOX_ENABLE_PUBLISH = '0';
+  await act(slot, 'publish', { confirm: true }, { status: 403 });
+  process.env.POSTBOX_ENABLE_PUBLISH = '1';
+  assert.equal(calls, 0);
+
+  const pending = act(slot, 'publish', { confirm: true });
+  try {
+    const request = await Promise.race([entered.promise, pending]);
+    assert.equal(request.imageUrl, imageUrl);
+    assert.equal(request.draftId, slot.id);
+    assert.equal(request.version, slot.version + 1);
+    const publishing = (await api('state')).drafts[0];
+    assert.equal(publishing.status, 'publishing');
+    assert.deepEqual(publishing.allowedActions, []);
+    await act(slot, 'publish', { confirm: true }, { status: 409 });
+
+    const observer = new DatabaseSync(dbPath);
+    const recoveredPath = join(dbPath, '..', 'native-recovered.sqlite');
+    try {
+      observer.prepare('VACUUM INTO ?').run(recoveredPath);
+    } finally {
+      observer.close();
+    }
+    const recovered = await createApp({ dbPath: recoveredPath, config });
+    try {
+      const reader = new DatabaseSync(recoveredPath);
+      try {
+        const row = reader.prepare('SELECT status, version FROM drafts WHERE id = ?').get(slot.id);
+        assert.equal(row.status, 'publish_uncertain');
+        assert.equal(row.version, publishing.version + 1);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    complete.resolve({ status: 'uncertain' });
+    await pending;
+  }
+
+  const uncertain = await pending;
+  assert.equal(uncertain.status, 'publish_uncertain');
+  assert.equal((await api('summary')).brands[0].uncertain, 1);
+  const restored = await act(uncertain, 'resolve', { found: false });
+  assert.equal(restored.status, 'scheduled');
+  const published = await act(restored, 'publish', { confirm: true });
+  assert.equal(published.status, 'published');
+  assert.equal(published.postId, 'fixture-post-id');
+  assert.equal(published.bufferId, null);
+  assert.deepEqual(published.allowedActions, []);
+  assert.equal((await api('summary')).brands[0].uncertain, 0);
+  assert.equal((await api('state')).activity[0].action, 'published');
+  assert.equal(calls, 2);
+});
