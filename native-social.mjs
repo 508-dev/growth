@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 
-const DISCOVERY_ERROR = 'Could not verify the publishing account.';
-const REJECTED = 'The post was rejected.';
-const UNCERTAIN = 'The provider may have received the post.';
+const DISCOVERY_ERROR = 'Check the configured profile, token, and permissions.';
+const REJECTED = 'The post was rejected. Check the configured profile, token, and publishing permissions.';
+const UNCERTAIN = 'The provider may have received the post. Check the destination for it before retrying.';
 const NUMERIC_ID = /^\d+$/;
 const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const BSKY = 'https://bsky.social/xrpc';
@@ -24,13 +24,17 @@ function mastodonHost(remoteId) {
   return { host, localId: match[1] };
 }
 
-async function readJson(response) {
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) throw new Error();
+async function readJson(response, signal) {
+  if (response.body === null) throw new Error();
   const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0;
   let body = '';
   try {
+    signal.throwIfAborted();
+    if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) throw new Error();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return JSON.parse(body + decoder.decode());
@@ -39,6 +43,8 @@ async function readJson(response) {
       body += decoder.decode(value, { stream: true });
     }
   } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -56,7 +62,7 @@ async function request(fetchImpl, url, options, consume) {
     return await Promise.race([deadline, (async () => {
       const response = await fetchImpl(url, { ...options, redirect: 'error', signal: controller.signal });
       if (response.redirected) throw new Error();
-      return consume(response);
+      return consume(response, controller.signal);
     })()]);
   } finally {
     clearTimeout(timer);
@@ -74,9 +80,9 @@ function options(token, body, headers = {}) {
 }
 
 async function verifiedJson(fetchImpl, url, requestOptions) {
-  return request(fetchImpl, url, requestOptions, response => {
+  return request(fetchImpl, url, requestOptions, (response, signal) => {
     if (response.status !== 200) throw new Error();
-    return readJson(response);
+    return readJson(response, signal);
   });
 }
 
@@ -151,9 +157,9 @@ function writeRequest({ provider, remoteId, token, text, draftId, version }, tar
       const key = createHash('sha256').update(JSON.stringify([String(draftId), version])).digest('hex');
       return {
         url: `https://${host}/api/v1/statuses`,
-        requestOptions: options(token, { status: text }, { 'Idempotency-Key': key }),
-        readId: async response => {
-          const { id } = await readJson(response);
+        requestOptions: options(token, { status: text, visibility: 'public' }, { 'Idempotency-Key': key }),
+        readId: async (response, signal) => {
+          const { id } = await readJson(response, signal);
           if (!matches(id, NUMERIC_ID)) throw new Error();
           return id;
         },
@@ -168,8 +174,8 @@ function writeRequest({ provider, remoteId, token, text, draftId, version }, tar
           collection: COLLECTION,
           record: { $type: COLLECTION, text, createdAt: new Date().toISOString() },
         }),
-        readId: async response => {
-          const { uri } = await readJson(response);
+        readId: async (response, signal) => {
+          const { uri } = await readJson(response, signal);
           if (typeof uri !== 'string' || !uri.startsWith(prefix)
               || !matches(uri.slice(prefix.length), /^[A-Za-z0-9._~:-]{1,512}$/)
               || uri.endsWith('/.') || uri.endsWith('/..')) throw new Error();
@@ -193,10 +199,10 @@ export async function publishSocial({ fetchImpl = globalThis.fetch, ...input } =
   }
 
   try {
-    return await request(fetchImpl, write.url, write.requestOptions, async response => {
+    return await request(fetchImpl, write.url, write.requestOptions, async (response, signal) => {
       if (response.status >= 400 && response.status < 500 && response.status !== 408) return rejection;
       if (!response.ok) throw new Error();
-      return { status: 'success', id: await write.readId(response) };
+      return { status: 'success', id: await write.readId(response, signal) };
     });
   } catch {
     return { status: 'uncertain', message: UNCERTAIN };

@@ -72,7 +72,7 @@ test('Mastodon discovers the exact host and keys writes by draft and version', a
     const provider = mock(verify, (url, options) => {
       assert.equal(url, 'https://social.example/api/v1/statuses');
       assert.equal(options.headers.Authorization, `Bearer ${token}`);
-      assert.deepEqual(JSON.parse(options.body), { status: draft.text });
+      assert.deepEqual(JSON.parse(options.body), { status: draft.text, visibility: 'public' });
       keys.push(options.headers['Idempotency-Key']);
       return Response.json({ id: '456' });
     });
@@ -89,7 +89,7 @@ test('Mastodon discovers the exact host and keys writes by draft and version', a
     '0x7f.0.0.1', '[::1]', 'social.example\n']) {
     const provider = mock();
     await assert.rejects(discoverSocial({ ...mastodon, remoteId: `42@${host}`, token, ...provider }),
-      { message: 'Could not verify the publishing account.' });
+      { message: 'Check the configured profile, token, and permissions.' });
     assert.equal(provider.calls(), 0);
   }
   const revoked = mock((...args) => {
@@ -141,7 +141,7 @@ test('identity failures and target mismatches stop before publishing', async () 
 test('provider errors use fixed messages and writes are never retried', async () => {
   const failure = () => { throw new Error(token); };
   await assert.rejects(discoverSocial({ ...member, token, ...mock(failure) }),
-    { message: 'Could not verify the publishing account.' });
+    { message: 'Check the configured profile, token, and permissions.' });
   for (const [write, status] of [
     [failure, 'uncertain'],
     [() => new Response(token, { status: 503 }), 'uncertain'],
@@ -153,7 +153,9 @@ test('provider errors use fixed messages and writes are never retried', async ()
     const provider = mock(() => Response.json(profile), write);
     const result = await publishSocial({ ...member, ...draft, ...provider });
     assert.equal(result.status, status);
-    assert.ok(!JSON.stringify(result).includes(token));
+    assert.equal(result.message, status === 'uncertain'
+      ? 'The provider may have received the post. Check the destination for it before retrying.'
+      : 'The post was rejected. Check the configured profile, token, and publishing permissions.');
     assert.equal(provider.calls(), 2);
   }
 });
@@ -173,22 +175,48 @@ test('deadlines cover a stalled connection and a stalled write body', async t =>
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const stalled = mock(() => new Promise(() => {}));
   const discovery = discoverSocial({ ...member, token, ...stalled });
-  const rejected = assert.rejects(discovery, { message: 'Could not verify the publishing account.' });
+  const rejected = assert.rejects(discovery, { message: 'Check the configured profile, token, and permissions.' });
   t.mock.timers.tick(5000);
   await rejected;
 
+  let cancelled = false;
   let writeSignal;
   let writeStarted;
   const started = new Promise(resolve => { writeStarted = resolve; });
   const provider = mock(() => Response.json(session), (_url, options) => {
     writeSignal = options.signal;
-    writeStarted();
-    return new Response(new ReadableStream({}));
+    return new Response(new ReadableStream({
+      pull() { writeStarted(); },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 }));
   });
   const published = publishSocial({ ...bluesky, ...draft, ...provider });
   await started;
   t.mock.timers.tick(5000);
   assert.equal((await published).status, 'uncertain');
   assert.equal(writeSignal.aborted, true);
+  assert.equal(cancelled, true);
   assert.equal(provider.calls(), 2);
+});
+
+test('empty bodies fail safely and oversized streams are cancelled and unlocked', async () => {
+  const empty = mock(() => new Response(null));
+  await assert.rejects(discoverSocial({ ...member, token, ...empty }),
+    { message: 'Check the configured profile, token, and permissions.' });
+  const emptyWrite = mock(() => Response.json(session), () => new Response(null));
+  assert.equal((await publishSocial({ ...bluesky, ...draft, ...emptyWrite })).status, 'uncertain');
+
+  for (const advertised of [true, false]) {
+    let cancelled = false;
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(65_537)); },
+      cancel() { cancelled = true; },
+    });
+    const headers = advertised ? { 'Content-Length': '65537' } : {};
+    const provider = mock(() => new Response(body, { headers }));
+    await assert.rejects(discoverSocial({ ...member, token, ...provider }),
+      { message: 'Check the configured profile, token, and permissions.' });
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  }
 });
