@@ -1,0 +1,139 @@
+.inference-box {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  padding: .9rem;
+}
+
+.inference-composer > summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.inference-composer[open] > summary {
+  margin-bottom: .75rem;
+}
+
+.inference-stack,
+.inference-field {
+  display: grid;
+  min-width: 0;
+  gap: .55rem;
+}
+
+.inference-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .65rem;
+}
+
+.inference-box :is(h3, h4, p) {
+  margin: 0;
+}
+
+.inference-field {
+  gap: .2rem;
+}
+
+.inference-field label {
+  font-size: .85rem;
+  font-weight: 680;
+}
+
+.inference-field :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+}
+
+.inference-field textarea {
+  resize: vertical;
+  min-height: 5rem;
+}
+
+.inference-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+
+.inference-box button,
+.inference-box a {
+  justify-self: start;
+  font-size: .86rem;
+}
+
+.inference-actions button {
+  padding: .35rem .6rem;
+}
+
+.inference-shortcuts button {
+  border-radius: 2rem;
+}
+
+.inference-box button.inference-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
+.inference-box a {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.inference-disclosure,
+.inference-status {
+  font-size: .86rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.inference-disclosure {
+  border-left: 2px solid var(--accent);
+  padding: .35rem .55rem;
+}
+
+.inference-status:empty {
+  display: none;
+}
+
+.inference-status.inference-error {
+  color: #a02c18;
+}
+
+.inference-profile,
+.inference-editor,
+.inference-result {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: .7rem;
+}
+
+.inference-profile {
+  display: flex;
+  gap: .6rem 1rem;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+}
+
+.inference-profile-detail,
+.inference-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.inference-copy {
+  white-space: pre-wrap;
+}
+
+.inference-result img {
+  max-width: 100%;
+  max-height: 25rem;
+  border-radius: 6px;
+  object-fit: contain;
+  object-position: left;
+}
