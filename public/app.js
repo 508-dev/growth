@@ -13,12 +13,12 @@ const channelGuidance = {
   email: ['Email', 'Include the subject line, preview text and email body.'],
 };
 const directAccounts = {
-  instagram: ['Instagram', 'Instagram professional account ID', 'Use a Meta token authorized to publish to this Instagram account.'],
-  threads: ['Threads', 'Threads user ID', 'Use a Threads token with publishing permission for this profile.'],
-  facebook_page: ['Facebook Pages', 'Facebook Page ID', 'Use a Page access token with publishing permission for this Page.'],
-  linkedin: ['LinkedIn', 'LinkedIn OpenID Connect subject', 'Use a member token with identity and posting permissions.'],
-  mastodon: ['Mastodon', 'Mastodon account ID and host', 'Enter a numeric ID followed by @ and the lowercase server host. The host must be listed in POSTBOX_MASTODON_HOSTS. Use an access token authorized to post.'],
-  bluesky: ['Bluesky', 'Bluesky handle', 'Use a lowercase handle without @ and an app password for that account.'],
+  instagram: ['Instagram', 'Instagram professional account ID', 'Use the user_id returned by /me with Instagram Login. Use a token authorized to publish to that professional account.'],
+  threads: ['Threads', 'Threads user ID', 'Use the id returned by the Threads /me endpoint. Use a token with publishing permission for that profile.'],
+  facebook_page: ['Facebook Pages', 'Facebook Page ID', 'Use the Page id returned by /me with a Page access token authorized to publish.'],
+  linkedin: ['LinkedIn', 'LinkedIn OpenID Connect subject', 'Use the sub returned by /v2/userinfo. Use a member token with identity and posting permissions.'],
+  mastodon: ['Mastodon', 'Mastodon account ID and host', 'Use the numeric id from /api/v1/accounts/verify_credentials, followed by @ and the lowercase server host. The host must be listed in POSTBOX_MASTODON_HOSTS. Use an access token authorized to post.'],
+  bluesky: ['Bluesky', 'Bluesky handle', 'Copy the handle from the Bluesky profile, lowercase and without @. Use an app password for that account.'],
 };
 
 function isDirect(provider) {
@@ -731,7 +731,8 @@ function showAction(draft, action, name) {
   } else if (action === 'publish') {
     const preview = node('div', null, 'publish-preview');
     preview.append(node('strong', 'Post publicly now'),
-      node('p', destinationLabel(destinationFor(draft)), 'subtle'), node('p', draft.text, 'prose'));
+      node('p', brandFor(draft.brandId).name + ' · ' + destinationLabel(destinationFor(draft)), 'subtle'),
+      node('p', draft.text, 'prose'));
     if (draft.imageUrl) preview.append(node('p', 'Image URL · ' + draft.imageUrl, 'subtle'));
     const label = node('label', null, 'check-row');
     const confirm = node('input');
@@ -813,12 +814,12 @@ function manageChannels(message = '') {
 
   const accounts = node('section', null, 'catalog-section');
   accounts.append(node('h3', 'Provider accounts'));
-  if (!state.accounts.length) accounts.append(node('p', 'Add an account to discover Buffer channels or label manual Metricool destinations.', 'subtle'));
+  if (!state.accounts.length) accounts.append(node('p', 'Add a provider account to verify a direct publishing destination, discover Buffer channels, or label manual Metricool destinations.', 'subtle'));
   for (const account of state.accounts) {
     const row = node('article', null, 'account-card');
     const title = node('div', null, 'meta');
     title.append(node('strong', account.name), badge(providerName(account.provider)),
-      account.archived ? badge('Archived') : badge(account.ready ? 'Ready' : 'Needs server token', account.ready ? 'approved' : 'attention'));
+      account.archived ? badge('Archived') : badge(account.ready ? 'Token configured' : 'Needs server token', account.ready ? 'approved' : 'attention'));
     const env = node('p', 'Server token ', 'subtle');
     env.append(node('code', account.env));
     row.append(title, node('p', accountCapacity(account), 'subtle'), env);
@@ -826,6 +827,10 @@ function manageChannels(message = '') {
     if (account.tokenSource === 'file') row.append(node('p', 'Using a token saved on the server.', 'subtle'));
     if (isDirect(account.provider)) row.append(node('p', directAccounts[account.provider][2], 'subtle'));
     if (account.provider === 'metricool') row.append(node('p', 'Metricool is for manual handoff. Discovery lists brands only.', 'subtle'));
+    if (isDirect(account.provider) && !account.archived) {
+      row.append(node('p', account.targets.length ? 'Target verified on last discovery.' :
+        'Run discovery to verify the target.', 'subtle'));
+    }
     if (account.targets.length) {
       const details = node('details');
       const list = node('ul', null, 'subtle');
@@ -873,7 +878,7 @@ function confirmCatalogArchive(path, id, name) {
     write(path + '/' + encodeURIComponent(id) + '/archive', {}, () => manageChannels(name + ' archived.'));
   });
   form.append(node('p', path === '/channels'
-    ? 'Existing drafts keep this destination in their history. It will be unavailable for new drafts and Buffer sends.'
+    ? 'Existing drafts keep this destination in their history. It will be unavailable for new drafts and provider delivery.'
     : 'This account will be unavailable for discovery and new destinations.', 'subtle'));
   finish();
 }
@@ -892,7 +897,7 @@ function openAccountForm() {
   const provider = field(form, 'account-provider', 'Provider', node('select'));
   options(provider, [['buffer', 'Buffer'], ['metricool', 'Metricool · manual handoff'],
     ...Object.entries(directAccounts).map(([id, [name]]) => [id, name + ' · direct'])]);
-  const id = textField(form, 'account-id', 'Account ID', 32);
+  const id = textField(form, 'account-id', 'Local account ID', 32);
   id.pattern = '[a-z](?:[a-z0-9]|-){0,31}';
   id.spellcheck = false;
   id.setAttribute('aria-describedby', 'account-env-guide');
@@ -920,7 +925,7 @@ function openAccountForm() {
     const tokenHint = state.settingsEnabled
       ? 'After saving, use Set token on the account or configure ' + env + ' on the server.'
       : 'Configure ' + env + ' on the server.';
-    guidance.textContent = 'Use a lowercase account ID beginning with a letter. ' + tokenHint +
+    guidance.textContent = 'Choose a lowercase ID for Postbox beginning with a letter. Enter the provider’s identifier separately. ' + tokenHint +
       (direct ? ' ' + direct[2] : buffer ? '' : ' Metricool supports manual handoff only.');
   };
   provider.addEventListener('change', update);
@@ -1142,7 +1147,7 @@ function openProviderToken(account, clearing = false) {
     write(path, { token: value }, () => manageChannels(clearing ? 'Server token cleared.' : 'Server token saved.'));
   });
   const hint = clearing
-    ? 'Remove the saved token for ' + account.name + '? Discovery and Buffer handoff require an active token.'
+    ? 'Remove the saved token for ' + account.name + '? Discovery and provider delivery require an active token.'
     : 'Enter a token for ' + account.name + '. Postbox stores it on the server and never displays its value.';
   form.append(node('p', hint, 'subtle'));
   const input = clearing ? null : field(form, 'provider-token', 'New token', node('input'));
