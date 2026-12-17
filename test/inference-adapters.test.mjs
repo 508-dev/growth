@@ -41,7 +41,7 @@ test('Chat Completions uses pinned built-ins and configured gateways with option
   for (const [provider, endpoint] of Object.entries(endpoints)) {
     const apiKey = provider === 'compatible' ? undefined : base.apiKey;
     assert.deepEqual(await runInference({
-      ...base, provider, apiKey,
+      ...base, provider, apiKey, explicitBase64: true,
       fetchImpl: async (url, init) => {
         assert.equal(url, endpoint + '/chat/completions');
         assert.equal(init.method, 'POST');
@@ -50,6 +50,7 @@ test('Chat Completions uses pinned built-ins and configured gateways with option
         assert.deepEqual(JSON.parse(init.body).messages.map(message => message.role), ['system', 'user']);
         const body = JSON.parse(init.body);
         assert.equal(body.model, base.model);
+        assert.equal(body.response_format, undefined);
         assert.match(body.messages[0].content, /social media copy/);
         assert.equal(body.messages[1].content, 'Make this warmer\n\nCurrent draft:\nDoors open Friday.');
         return Response.json({ choices: [{ message: { content: ' See you Friday! ' } }] });
@@ -93,7 +94,10 @@ test('OpenAI and gateways use the Images API for JSON generation and multipart e
             assert.ok(init.body instanceof FormData);
             assert.equal(init.body.get('prompt'), base.prompt);
             assert.equal(init.body.get('model'), base.model);
-            const file = init.body.get(provider === 'openai' ? 'image[]' : 'image');
+            assert.equal(init.body.has('response_format'), false);
+            const field = provider === 'bifrost' ? 'image[]' : 'image';
+            assert.equal(init.body.has(field === 'image' ? 'image[]' : 'image'), false);
+            const file = init.body.get(field);
             assert.equal(file.type, 'image/jpeg');
             assert.equal(Buffer.from(await file.arrayBuffer()).toString('base64'), jpeg.split(',')[1]);
           } else {
@@ -108,13 +112,33 @@ test('OpenAI and gateways use the Images API for JSON generation and multipart e
   }
 });
 
+test('explicit base64 applies only to opted-in gateway image generation and edits', async () => {
+  for (const provider of ['litellm', 'bifrost', 'compatible', 'openai']) {
+    for (const explicitBase64 of [true, false]) {
+      for (const image of [undefined, png]) {
+        const expected = explicitBase64 && provider !== 'openai' ? 'b64_json' : undefined;
+        let responseFormat;
+        await runInference({
+          ...base, provider, kind: 'image', image, explicitBase64,
+          fetchImpl: async (_url, { body }) => {
+            responseFormat = image ? body.get('response_format') ?? undefined : JSON.parse(body).response_format;
+            return Response.json({ data: [{ b64_json: png.split(',')[1] }] });
+          },
+        });
+        assert.equal(responseFormat, expected, provider);
+      }
+    }
+  }
+});
+
 test('OpenRouter image generation and editing use chat modalities and inline image URLs', async () => {
   for (const image of [undefined, png]) {
     assert.deepEqual(await runInference({
-      ...base, provider: 'openrouter', kind: 'image', text: undefined, image,
+      ...base, provider: 'openrouter', kind: 'image', text: undefined, image, explicitBase64: true,
       fetchImpl: async (url, init) => {
         assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
         const body = JSON.parse(init.body);
+        assert.equal(body.response_format, undefined);
         assert.deepEqual(body.modalities, ['image', 'text']);
         assert.deepEqual(body.messages, [{
           role: 'user',
@@ -181,7 +205,7 @@ test('caps streamed responses even without a Content-Length header and cancels t
   assert.equal(cancelled, true);
 });
 
-test('text and image deadlines apply during response streaming', async (t) => {
+test('text and image deadlines cancel stalled response streams that ignore the fetch signal', { timeout: 2000 }, async (t) => {
   for (const [kind, duration] of [['text', 30_000], ['image', 120_000]]) {
     await t.test(kind, async t => {
       const controller = new AbortController();
@@ -189,15 +213,16 @@ test('text and image deadlines apply during response streaming', async (t) => {
         assert.equal(ms, duration);
         return controller.signal;
       });
-      await assert.rejects(runInference({
-        ...base, kind,
-        fetchImpl: async (_url, { signal }) => new Response(new ReadableStream({
-          start(stream) {
-            signal.addEventListener('abort', () => stream.error(signal.reason), { once: true });
-          },
-          pull() { controller.abort(new Error('synthetic timeout')); },
-        })),
-      }), { name: 'InferenceError', message: /timed out/i });
+      let cancellations = 0;
+      const body = new ReadableStream({
+        pull() { setImmediate(() => controller.abort(new Error('synthetic timeout'))); },
+        cancel() { cancellations++; },
+      }, { highWaterMark: 0 });
+      await assert.rejects(runInference({ ...base, kind, fetchImpl: async () => new Response(body) }), {
+        name: 'InferenceError', message: /timed out/i,
+      });
+      assert.equal(cancellations, 1);
+      assert.equal(body.locked, false);
     });
   }
 });

@@ -42,7 +42,7 @@ export function validateImage(image) {
   return parseImage(image) !== null;
 }
 
-function buildRequest({ provider, apiKey, kind, model, prompt, text, image, source }) {
+function buildRequest({ provider, apiKey, kind, model, prompt, text, image, source, explicitBase64 }) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
   const instruction = text ? `${prompt}\n\nCurrent draft:\n${text}` : prompt;
   const message = { role: 'user', content: instruction };
@@ -82,19 +82,21 @@ function buildRequest({ provider, apiKey, kind, model, prompt, text, image, sour
     };
   }
 
+  const responseFormat = explicitBase64 === true && GATEWAY_PROVIDERS.has(provider) ? 'b64_json' : undefined;
   if (source) {
     delete headers['Content-Type']; // Fetch adds the multipart boundary.
     const body = new FormData();
     body.set('model', model);
     body.set('prompt', instruction);
-    const field = provider === 'openai' ? 'image[]' : 'image';
+    if (responseFormat) body.set('response_format', responseFormat);
+    const field = provider === 'bifrost' ? 'image[]' : 'image';
     body.set(field, new Blob([source.bytes], { type: `image/${source.format}` }), `source.${source.format}`);
     return { path: '/images/edits', headers, body };
   }
   return {
     path: '/images/generations',
     headers,
-    body: JSON.stringify({ model, prompt: instruction, n: 1 }),
+    body: JSON.stringify({ model, prompt: instruction, n: 1, response_format: responseFormat }),
   };
 }
 
@@ -110,7 +112,7 @@ function statusError(status) {
   return 'The inference provider returned an invalid response.';
 }
 
-async function readResponse(response, limit) {
+async function readResponse(response, limit, signal) {
   const body = response.body;
   if (!response.ok) {
     void body?.cancel().catch(() => {});
@@ -124,20 +126,25 @@ async function readResponse(response, limit) {
   }
 
   const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
   const chunks = [];
   let length = 0;
   try {
+    signal.throwIfAborted();
     while (true) {
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) break;
       length += value.byteLength;
       if (length > limit) {
-        void reader.cancel().catch(() => {});
         throw new InferenceError('The inference provider response exceeds the size limit.');
       }
       if (value.byteLength) chunks.push(value);
     }
   } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 
@@ -176,7 +183,7 @@ function getResult(result, provider, kind) {
 }
 
 export async function runInference({
-  provider, baseUrl, apiKey, kind, model, prompt, text, image, fetchImpl = fetch,
+  provider, baseUrl, apiKey, kind, model, prompt, text, image, explicitBase64, fetchImpl = fetch,
 }) {
   // The profile service supplies the operator-approved base URL for gateways.
   const url = BUILTIN_URLS.get(provider) ?? (GATEWAY_PROVIDERS.has(provider) ? baseUrl : null);
@@ -192,10 +199,10 @@ export async function runInference({
 
   const signal = AbortSignal.timeout(kind === 'image' ? 120_000 : 30_000);
   try {
-    const { path, headers, body } = buildRequest({ provider, apiKey, kind, model, prompt, text, image, source });
+    const { path, headers, body } = buildRequest({ provider, apiKey, kind, model, prompt, text, image, source, explicitBase64 });
     const response = await fetchImpl(url + path, { method: 'POST', headers, body, redirect: 'manual', signal });
     const limit = kind === 'image' ? MAX_IMAGE_RESPONSE_BYTES : MAX_TEXT_RESPONSE_BYTES;
-    return getResult(await readResponse(response, limit), provider, kind);
+    return getResult(await readResponse(response, limit, signal), provider, kind);
   } catch (error) {
     if (signal.aborted || error?.name === 'TimeoutError') {
       throw new InferenceError('The inference provider request timed out. Try again or select another model.');
