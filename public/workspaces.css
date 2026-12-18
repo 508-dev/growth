@@ -1,0 +1,21 @@
+.workspace-control select {
+  max-inline-size: min(18rem, 68vw);
+  border-color: var(--muted);
+}
+
+#workspace-view-status,
+.workspace-context {
+  overflow-wrap: anywhere;
+}
+
+#workspace-view-status {
+  margin-block: -1rem 1rem;
+}
+
+.workspace-context {
+  display: block;
+  margin-block: .5rem 1rem;
+  padding: .45rem .75rem;
+  border-inline-start: 2px solid var(--accent);
+  background: var(--paper);
+}

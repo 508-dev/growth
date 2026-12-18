@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/calendar.css">
   <link rel="stylesheet" href="/assistant.css">
+  <link rel="stylesheet" href="/workspace-settings.css">
+  <link rel="stylesheet" href="/workspaces.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -68,8 +70,9 @@
     <div id="workspace" hidden>
       <section class="intro" aria-labelledby="week-title">
         <div><p class="eyebrow">Social media</p><h1 id="week-title">Weekly planner</h1><p id="week-range" class="subtle"></p></div>
-        <div class="toolbar"><label class="brand-control" for="brand-filter">Brand<select id="brand-filter"></select></label><button id="manage-channels" type="button" hidden>Channels</button><button id="settings" type="button" hidden>Settings</button><button id="refresh" type="button">Refresh</button><button id="new-idea" class="primary" type="button">＋ New idea</button></div>
+        <div class="toolbar"><label class="brand-control workspace-control" id="workspace-control" for="workspace-filter" hidden>Workspace<select id="workspace-filter"></select></label><label class="brand-control" for="brand-filter">Brand<select id="brand-filter"></select></label><button id="manage-channels" type="button" hidden>Channels</button><button id="settings" type="button" hidden>Settings</button><button id="refresh" type="button">Refresh</button><button id="new-idea" class="primary" type="button">＋ New idea</button></div>
       </section>
+      <p id="workspace-view-status" class="subtle" role="status" hidden></p>
       <div id="overview-note" class="overview-note subtle" hidden><span id="overview-note-text"></span><button id="view-all-brands" type="button">View all</button></div>
       <p id="workspace-message" class="notice" role="status" hidden></p>
       <div id="reminders" class="reminders" aria-label="Draft reminders" role="group" hidden></div>
@@ -85,6 +88,7 @@
   </main>
   <dialog id="drawer" aria-labelledby="drawer-title">
     <div class="drawer-heading"><h2 id="drawer-title"></h2><button id="close-drawer" type="button" aria-label="Close panel">×</button></div>
+    <p id="drawer-workspace" class="workspace-context subtle" hidden></p>
     <p id="drawer-error" class="error" role="alert"></p>
     <div id="drawer-object"></div>
     <div id="drawer-form"></div>
