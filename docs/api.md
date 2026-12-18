@@ -10,6 +10,24 @@ Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objec
 - Owner-only `POST /api/v1/accounts/{id}/token` takes `{token}` and returns `{ok:true}`. Send a string to replace a token or `null` to clear it. Environment-managed accounts reject changes. Owner state includes `settingsEnabled` and the per-account `tokenSource` (`env`, `file` or `null`).
 - Owner-only `GET /api/v1/federation` returns `{peers}`. Each entry has a configured `name` and either a remote instance summary or an `error`. The server reads destinations from its own settings. No remote actions or credentials are exposed.
 
+## Delegated workspaces
+
+[Pair in Settings](hosting.md#connect-instances) or use the following owner operations. Paths below are relative to `/api/v1`. Bearer keys for linked workspaces stay server-side.
+
+| Method and path | Input and result |
+| --- | --- |
+| GET `/workspaces` | Owner receives `{grants,links,agents}`. A local agent gets only `{links}` for its explicit assignments. The local owner’s `/state` also includes the links in `workspaces` |
+| POST `/workspaces/invite` | Send `{name,brandIds,permissions}` to the granting server. Returns `{code,expiresAt}` once. Choose an audit label and an explicit list of brands. Permissions are any subset of `draft`, `review`, `deliver`, `publish`, `agent`. An empty list shares read access |
+| POST `/workspaces/connect` | Send `{name,origin,code,agentName?}` to the receiving server. Returns `{link}` with its local ID, name, origin, instance ID, brand IDs, permissions and optional agent assignment |
+| POST `/workspaces/revoke` | Send `{id}` with a granting server’s pending or active grant ID. Returns `{ok:true}` |
+| POST `/workspaces/unlink` | Send `{id}` with a receiving server’s link ID. Returns `{ok:true}` |
+
+The receiving server exchanges the invitation once via `POST /workspaces/redeem` on the granting server. That endpoint uses the invitation as proof and accepts no Authorization header. Keep codes and redemption replies out of logs. Local owner keys are never sent across installations.
+
+For remote work, prefix the usual editorial path with `/workspaces/{linkId}`. For example, an assigned agent can use its existing local key to list links, request `GET /api/v1/workspaces/{linkId}/state`, then create an idea and draft with `POST /api/v1/workspaces/{linkId}/ideas` and `POST /api/v1/workspaces/{linkId}/drafts`. The agent uses a separate credential at the source. Its human owner’s review and delivery permissions do not apply. Replacing the agent’s local key breaks the assignment.
+
+A receiving owner may use `POST /workspaces/{linkId}/drafts/{draftId}/{action}` with the current version and the same payload as a local action. Use the source’s `allowedActions`. Direct publishing still needs explicit confirmation. Keep IDs grouped by workspace. A link never forwards administrative operations, assistant calls or requests to another link. A failed connection or invalid snapshot returns 502. If a write was unconfirmed, check the source before trying again. Responses are limited to 8 MiB.
+
 ## Optional writing and image assistant
 
 Only the owner can use these endpoints. Owner state includes `inference` with the configured `gateways` and a list of `profiles` without API keys. See [provider setup and data sharing](assistant.md).
@@ -95,7 +113,7 @@ Send `POST /api/v1/drafts/{id}/{action}` with `{"version":1}` using the actual c
 | schedule | scheduledAt | Approved or scheduled to scheduled, future and before expiry |
 | handoff | | Scheduled to handed_off after manual confirmation |
 | buffer | | Approved or scheduled through sending to buffer_draft. Rejection restores prior state. Ambiguous results become uncertain |
-| publish | `confirm: true` | Owner only. Approved or due scheduled through publishing to published. Requires `POSTBOX_ENABLE_PUBLISH=1`. Rejection restores the prior state. Ambiguous results become publish_uncertain |
+| publish | `confirm: true` | Owner or publish delegate. Approved or due scheduled through publishing to published. Requires `POSTBOX_ENABLE_PUBLISH=1`. Rejection restores the prior state. Ambiguous results become publish_uncertain |
 | resolve | found, boolean | After checking the provider, confirm uncertain as buffer_draft or publish_uncertain as published. A negative result restores approval or schedule |
 | archive | | Close an active draft, even after expiry |
 

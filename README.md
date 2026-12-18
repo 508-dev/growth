@@ -22,6 +22,7 @@ Compose creates a private PostgreSQL 17 database and generates its passwords. On
 - Open [Settings](docs/images/brands.png) to add brands, edit names and timezones or keep a busy brand separate.
 - Use **Channels** for manual destinations, Buffer, Metricool or [direct connections](docs/direct.md) to your own social accounts.
 - Optionally, open **Settings → Writing & images** to [connect an assistant](docs/assistant.md) for drafting, rewriting and image work.
+- [Connect another Postbox](docs/hosting.md#connect-instances) to plan across installations. Pick a workspace to act on its drafts or view [all calendars together](docs/images/workspaces.png).
 - Open **New idea** to create your first post. Your access token stays in browser memory until sign-out or reload.
 
 See the [hosting guide](docs/hosting.md) for Coolify, frequent releases, backups, recovery, migration from SQLite and [read-only federation](docs/images/federation.png).
@@ -72,7 +73,7 @@ Each user gets a separate `<user>.key` file. Transfer it privately and remove th
 Settings changes apply immediately. Stop the process before editing configuration files directly. In `$POSTBOX_DATA/config.json`, add a brand to `brands` with a unique permanent ID, display name and IANA timezone, for example `{"id":"fern","name":"Fern & Fold","timezone":"Europe/London"}`. Use comma-separated IDs like `tide,fern` with `add`, or edit an existing user's `brandIds`. Keep the single owner. Remove a collaborator's user entry to revoke their key. Restart for changes to take effect. Never reuse a brand ID for a different business.
 
 - Run one process per data directory on a local filesystem. Back up the whole directory while stopped, including SQLite side files. Protect backups like the original. Keep the database and its config together.
-- For an independent business use a fresh directory, separate OS access, keys, provider settings and `PORT`. Use a distinct summary reader for each authorized instance. [API v1](docs/api.md) describes the read model.
+- For an independent business use a fresh directory, separate OS access, keys, provider settings and `PORT`. For counts alone, use a distinct summary reader per instance. For remote drafting or review, grant access to specific brands from Settings. [API v1](docs/api.md) describes the read model.
 - Native startup listens on IPv4 loopback by default. For remote use, put an authenticated HTTPS reverse proxy in front, restrict network access, rate limit requests and keep authorization headers and bodies out of logs. This first release targets small trusted teams. State snapshots include all accessible copy and the last 50 draft events per brand.
 
 ## Upgrade from Growth
@@ -116,11 +117,11 @@ To use a provider account you already manage, follow these steps for each indepe
 
 Connect accounts you manage with credentials from your own developer apps. Use [the setup guide](docs/direct.md) to find each account ID, verify the profile and [assign a destination](docs/images/direct-destination.png). You can mix direct, manual and Buffer destinations within one brand.
 
-Public posting is **off by default**. With `POSTBOX_ENABLE_PUBLISH=1`, only the owner can [confirm publication](docs/images/direct-confirm.png) for an approved post or a scheduled post that is due. Check the provider if the [outcome is uncertain](docs/images/direct-resolve.png). Postbox never retries automatically.
+Public posting is **off by default**. With `POSTBOX_ENABLE_PUBLISH=1`, the owner or a delegate with explicit publishing permission can [confirm publication](docs/images/direct-confirm.png) for an approved post or a scheduled post that is due. Check the provider if the [outcome is uncertain](docs/images/direct-resolve.png). Postbox never retries automatically.
 
 ### Buffer drafts
 
-After approval, the owner can choose [**Send to Buffer drafts**](docs/images/buffer.png) immediately or after scheduling. Postbox sends one text draft to the chosen account via the [official draft mutation](https://developers.buffer.com/examples/create-draft-post.html) with `saveToDraft: true`. A [successful response](docs/images/saved.png) records its Buffer ID. No automatic posting, thread splitting, retries or account switching.
+After approval, the owner or a delegate with delivery permission can choose [**Send to Buffer drafts**](docs/images/buffer.png) immediately or after scheduling. Postbox sends one text draft to the chosen account via the [official draft mutation](https://developers.buffer.com/examples/create-draft-post.html) with `saveToDraft: true`. A [successful response](docs/images/saved.png) records its Buffer ID. No automatic posting, thread splitting, retries or account switching.
 
 Each profile marked Free permits up to three active Buffer destinations across all brands. This is a local check against the declared plan. Buffer controls actual connected channels, lifetime limits, [plan access](https://support.buffer.com/en-us/articles/buffer-pricing-and-features-6pJrOPuzIt) and [API quotas](https://developers.buffer.com/guides/api-limits.html). Postbox only maps existing channels. A definite rejection restores the prior approval or schedule. For an uncertain outcome, [check Buffer and record whether the draft exists](docs/images/reconcile.png) before any retry.
 

@@ -49,7 +49,7 @@ try {
     rmSync(scratch, { recursive: true, force: true });
   }
   // Isolate browser fixtures (including two concurrent instances) from the import test.
-  for (let i = 1; i <= 11; i++) docker('exec', name, 'createdb', '-U', 'postgres', 'browser_' + i);
+  for (let i = 1; i <= 13; i++) docker('exec', name, 'createdb', '-U', 'postgres', 'browser_' + i);
   execFileSync(process.execPath, ['--test', 'browser/workflow.mjs'], {
     env: { ...process.env, POSTBOX_BROWSER_CLUSTER: url }, stdio: 'inherit', timeout: 180000,
   });
