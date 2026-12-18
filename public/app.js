@@ -172,9 +172,11 @@ async function refresh(updatePanel = true) {
       const results = await Promise.allSettled(links.map(async (link) => [link.id, link.name, await loadRemote(link, next.user)]));
       if (session !== sessionVersion) return;
       const available = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-      const unavailable = links.filter((link, index) => results[index].status === 'rejected').map(({ name }) => name);
+      const unavailable = results.flatMap((result, index) => result.status === 'rejected'
+        ? [links[index].name + ' · ' + (result.reason?.message || 'Workspace unavailable.')]
+        : []);
       ({ state, targets } = combineStates(next, available));
-      workspaceStatus(unavailable.length ? 'Unavailable workspaces · ' + unavailable.join(', ') : '');
+      workspaceStatus(unavailable.join(' / '));
     } else {
       const link = currentLink();
       workspaceStatus('Loading ' + link.name + '…');
@@ -184,14 +186,14 @@ async function refresh(updatePanel = true) {
       workspaceStatus(link.origin);
     }
     render();
-    if (updatePanel && panel?.type === 'draft') renderDraftContext(panel.id);
+    if (updatePanel && get('drawer').open && panel?.type === 'draft') renderDraftContext(panel.id);
   } catch (error) {
     if (session !== sessionVersion) return;
     if (workspaceView !== localView) {
       targets.clear();
       state = workspaceView === combinedView ? combineStates(localState, []).state : emptyWorkspace(state.user);
       get('drawer').close();
-      workspaceStatus('Workspace unavailable. Refresh to try again.');
+      workspaceStatus(error.message || 'Workspace unavailable. Refresh to try again.');
       render();
     }
     throw error;
@@ -216,8 +218,8 @@ async function switchWorkspace(view, open) {
   try {
     await refresh(false);
     if (token && workspaceView === view) open?.();
-  } catch {
-    if (token && workspaceView === localView) notice('Could not refresh the local workspace.', true);
+  } catch (error) {
+    if (token && workspaceView === localView) notice(error.message || 'Could not refresh the local workspace.', true);
   }
 }
 
@@ -506,6 +508,10 @@ function clearFormGuard() {
 
 function canDiscardForm() {
   if (assistantGuard?.isPending()) {
+    if (panel?.type === 'federation') {
+      drawerError('Wait for the workspace update to finish.');
+      return false;
+    }
     if (panel?.type === 'settings') {
       drawerError('Wait for the profile change to finish.');
       return false;
@@ -565,7 +571,7 @@ function makeForm(label, submit) {
   const sessionToken = token;
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (!form.isConnected || workspace !== workspaceView || sessionToken !== token || reading) return;
+    if (!form.isConnected || !get('drawer').open || workspace !== workspaceView || sessionToken !== token || reading) return;
     submit();
   });
   get('drawer-form').replaceChildren(form);
@@ -582,13 +588,13 @@ function makeForm(label, submit) {
 }
 
 async function write(path, payload, onSuccess, onSaved) {
-  if (writing || reading || panel?.workspace !== workspaceView) return;
+  const dialog = get('drawer');
+  if (writing || reading || !dialog.open || panel?.workspace !== workspaceView) return;
   writing = true;
   window.addEventListener('beforeunload', warnBeforeUnload);
   notice('');
   sessionVersion++;
   const workspace = workspaceView;
-  const dialog = get('drawer');
   dialog.classList.add('is-saving');
   const controls = [...dialog.querySelectorAll('button')].filter((control) => !control.disabled);
   for (const control of controls) control.disabled = true;
@@ -598,11 +604,13 @@ async function write(path, payload, onSuccess, onSaved) {
     try {
       result = await api(path, payload);
     } catch (error) {
-      drawerError(error.message || 'Could not save.');
+      const message = error.message || 'Could not save.';
+      drawerError(message);
       try {
         await refresh();
+        if (!dialog.open || workspaceView !== workspace) notice(message, true);
       } catch {
-        notice('The workspace could not refresh.', true);
+        notice(message, true);
       }
       return;
     }
@@ -625,7 +633,10 @@ async function write(path, payload, onSuccess, onSaved) {
       (typeof result.message === 'string' && result.message.trim() ? result.message : fallback);
     try {
       await refresh(false);
-      if (workspaceView !== workspace) return;
+      if (workspaceView !== workspace) {
+        if (handoffMessage) notice(handoffMessage, true);
+        return;
+      }
       onSuccess(result);
       if (handoffMessage) drawerError(handoffMessage);
     } catch {
@@ -637,7 +648,7 @@ async function write(path, payload, onSuccess, onSaved) {
         notice('Refresh to load the latest workspace.');
       } else {
         dialog.close();
-        notice('Saved. Refresh to load the latest workspace.');
+        notice(handoffMessage || 'Saved. Refresh to load the latest workspace.', Boolean(handoffMessage));
       }
     }
   } finally {
@@ -789,6 +800,16 @@ function renderDraftContext(id) {
     target.append(node('p', 'Direct publishing is unavailable. Check that POSTBOX_ENABLE_PUBLISH=1 and that the connected account has a valid token and verified target.', 'subtle'));
   } else if (ownerDirect && draft.status === 'scheduled' && !draft.due) {
     target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
+  }
+  const delegatedPublish = workspaceView !== localView && state.user.role === 'delegate' &&
+    state.user.permissions.includes('publish');
+  if (delegatedPublish && direct && !draft.expired && ['approved', 'scheduled'].includes(draft.status)) {
+    if (destination.archived || !destination.canPublish ||
+        ((draft.status === 'approved' || draft.due) && !mayAct(state, draft, 'publish'))) {
+      target.append(node('p', 'Direct publishing is unavailable for this destination. Check with the workspace owner.', 'subtle'));
+    } else if (draft.status === 'scheduled' && !draft.due) {
+      target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
+    }
   }
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
   const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
@@ -1339,10 +1360,10 @@ async function openFederation() {
   context.append(actions, workspaceSettings, results);
   assistantGuard = mountWorkspaceSettings({
     container: workspaceSettings, brands: state.brands, api: localApi,
+    onGuardChange: updateGuard,
     onChange: async () => { await refresh(false); },
   });
-  workspaceSettings.addEventListener('input', updateGuard);
-  workspaceSettings.addEventListener('change', updateGuard);
+  updateGuard();
   try {
     const { peers } = await api('/federation');
     if (panel !== view || !get('drawer').open) return;

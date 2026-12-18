@@ -1,3 +1,7 @@
+#workspace-control {
+  margin-right: .75rem;
+}
+
 .workspace-control select {
   max-inline-size: min(18rem, 68vw);
   border-color: var(--muted);
