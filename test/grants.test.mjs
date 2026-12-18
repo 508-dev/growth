@@ -14,6 +14,7 @@ class HttpError extends Error {
 }
 
 const digest = token => createHash('sha256').update(token).digest('hex');
+const responseFrom = remote => (_, stage) => stage === 'inspect' ? { instanceId: remote.instanceId } : remote;
 const origin = 'https://studio.example';
 const owner = { role: 'owner' };
 const agent = { role: 'agent', name: 'fixture-agent', tokenHash: digest('fixture-agent') };
@@ -35,8 +36,9 @@ test('redeems once, binds the hub agent to its local identity, and revokes acros
   assert.equal(expiresAt, '2026-12-19T00:15:00.000Z');
   assert.equal(source.store.info(owner).grants[0].status, 'pending');
   let credentials;
-  const { link } = await hub.store.connect({ name: 'Studio', origin, code, agentName: agent.name }, body => {
-    assert.deepEqual(body, { code, instanceId: 'hub', requireAgent: true });
+  const { link } = await hub.store.connect({ name: 'Studio', origin, code, agentName: agent.name }, (body, stage) => {
+    if (stage === 'inspect') return source.store.inspect(body);
+    assert.deepEqual(body, { code, instanceId: 'hub', requireAgent: true, expectedInstanceId: 'source' });
     credentials = source.store.redeem(body);
     return credentials;
   });
@@ -88,12 +90,21 @@ test('rejects malformed invitations, expires pending grants, and throttles guess
   assert.deepEqual(store.info(owner).grants, []);
   assert.throws(() => store.redeem({ code: old.code, instanceId: 'hub' }), { code: 'invalid_code' });
   const valid = store.invite({ ...invitation, permissions: [] });
+  advance(15 * 60_000 - 1);
+  assert.throws(() => store.inspect({ code: 'bad', instanceId: 'hub' }), { code: 'invalid_code' });
   for (let i = 0; i < 19; i++) {
     assert.throws(() => store.redeem({ code: 'bad', instanceId: `hub-${i}` }), { code: 'invalid_code' });
   }
-  assert.throws(() => store.redeem({ code: valid.code, instanceId: 'hub' }), { status: 429 });
-  advance(60_000);
+  const guess = { code: randomBytes(32).toString('base64url'), instanceId: 'hub' };
+  assert.throws(() => store.redeem(guess), { status: 429 });
+  assert.deepEqual(store.inspect({ code: valid.code, instanceId: 'hub' }), { instanceId: 'source' });
   assert.deepEqual(store.redeem({ code: valid.code, instanceId: 'hub' }).permissions, []);
+  assert.throws(() => store.redeem({ code: valid.code, instanceId: 'hub' }), { status: 429 });
+  const another = store.invite(invitation);
+  assert.ok(store.redeem({ code: another.code, instanceId: 'hub' }).token);
+  assert.throws(() => store.inspect(guess), { status: 429 });
+  advance(60_000);
+  assert.throws(() => store.redeem(guess), { code: 'invalid_code' });
 });
 
 test('validates requests and responses before persisting and refuses duplicate and self links', async t => {
@@ -104,15 +115,15 @@ test('validates requests and responses before persisting and refuses duplicate a
   const unused = () => assert.fail('exchange must not run');
   await assert.rejects(store.connect({ ...body, agentName: 'unknown' }, unused), { status: 400 });
   await assert.rejects(store.connect({ ...body, origin: 'http://studio.example' }, unused), { status: 400 });
-  await assert.rejects(store.connect({ ...body, agentName: agent.name }, () => remote), { code: 'agent_not_granted' });
+  await assert.rejects(store.connect({ ...body, agentName: agent.name }, responseFrom(remote)), { code: 'agent_not_granted' });
   for (const fields of [{ token: 'short' }, { brandIds: ['fixture', 'fixture'] }, { permissions: ['agent'] }, { agentToken: token() }]) {
-    await assert.rejects(store.connect(body, () => ({ ...remote, ...fields })), { code: 'invalid_workspace_response' });
+    await assert.rejects(store.connect(body, responseFrom({ ...remote, ...fields })), { code: 'invalid_workspace_response' });
   }
-  await assert.rejects(store.connect(body, () => ({ ...remote, instanceId: 'hub' })), { status: 409 });
+  await assert.rejects(store.connect(body, responseFrom({ ...remote, instanceId: 'hub' })), { status: 409 });
   assert.deepEqual(store.info(owner).links, []);
-  assert.equal((await store.connect(body, () => remote)).link.agentName, null);
+  assert.equal((await store.connect(body, responseFrom(remote))).link.agentName, null);
   await assert.rejects(store.connect(body, unused), { status: 409 });
-  await assert.rejects(store.connect({ ...body, origin: 'https://alias.example' }, () => remote), { status: 409 });
+  await assert.rejects(store.connect({ ...body, origin: 'https://alias.example' }, responseFrom(remote)), { status: 409 });
 });
 
 test('reserves the origin and last link slot during exchange', async t => {
@@ -121,10 +132,10 @@ test('reserves the origin and last link slot during exchange', async t => {
   const body = { name: 'Studio', code: token, origin };
   const remote = { instanceId: 'source', brandIds: ['fixture'], permissions: [], token };
   for (let i = 0; i < 7; i++) {
-    await store.connect({ ...body, origin: `https://source-${i}.example` }, () => ({ ...remote, instanceId: `source-${i}` }));
+    await store.connect({ ...body, origin: `https://source-${i}.example` }, responseFrom({ ...remote, instanceId: `source-${i}` }));
   }
   const exchange = Promise.withResolvers();
-  const pending = store.connect(body, () => exchange.promise);
+  const pending = store.connect(body, (_, stage) => stage === 'inspect' ? { instanceId: remote.instanceId } : exchange.promise);
   const unused = () => assert.fail('exchange must not run');
   await assert.rejects(store.connect(body, unused), { status: 409 });
   await assert.rejects(store.connect({ ...body, origin: 'https://other.example' }, unused), { status: 409 });
@@ -139,10 +150,11 @@ test('refuses an agent mismatch before consuming the invitation and preserves sa
   const { code } = source.store.invite({ ...invitation, permissions: ['draft'] });
   const body = { name: 'Studio', origin, code };
   let refusal;
-  await assert.rejects(hub.store.connect({ ...body, agentName: agent.name }, request => {
+  await assert.rejects(hub.store.connect({ ...body, agentName: agent.name }, (request, stage) => {
+    assert.equal(stage, 'inspect');
     assert.deepEqual(request, { code, instanceId: 'hub', requireAgent: true });
     try {
-      return source.store.redeem(request);
+      return source.store.inspect(request);
     } catch (error) {
       refusal = error;
       throw error;
@@ -150,10 +162,29 @@ test('refuses an agent mismatch before consuming the invitation and preserves sa
   }), error => error === refusal && error.status === 403 && error.code === 'agent_not_granted');
   assert.equal(source.store.info(owner).grants[0].status, 'pending');
   assert.deepEqual(hub.store.info(owner).links, []);
-  const { link } = await hub.store.connect(body, request => {
-    assert.deepEqual(request, { code, instanceId: 'hub' });
+  const { link } = await hub.store.connect(body, (request, stage) => {
+    if (stage === 'inspect') return source.store.inspect(request);
+    assert.deepEqual(request, { code, instanceId: 'hub', expectedInstanceId: 'source' });
     return source.store.redeem(request);
   });
   assert.equal(link.agentName, null);
   assert.equal(source.store.info(owner).grants[0].status, 'active');
+});
+
+test('preserves configured IDs exactly and reserves source identity across concurrent aliases', async t => {
+  const source = fixture(t, 'studio ');
+  const hub = fixture(t, ' studio');
+  const exchange = (request, stage) => source.store[stage](request);
+  const first = { name: 'First', origin, code: source.store.invite(invitation).code };
+  const second = { name: 'Second', origin: 'https://alias.example', code: source.store.invite(invitation).code };
+  const [a, b] = await Promise.allSettled([hub.store.connect(first, exchange), hub.store.connect(second, exchange)]);
+  assert.equal(a.status, 'fulfilled');
+  assert.equal(a.value.link.instanceId, 'studio ');
+  assert.equal(b.reason.code, 'workspace_conflict');
+  assert.equal(JSON.parse(readFileSync(source.path, 'utf8')).grants[0].hubInstanceId, ' studio');
+  await assert.rejects(hub.store.connect(second, exchange), { status: 409 });
+  assert.deepEqual(source.store.info(owner).grants.map(g => g.status), ['active', 'pending']);
+  hub.store.unlink({ id: a.value.link.id });
+  assert.throws(() => source.store.redeem({ ...second, instanceId: ' studio', expectedInstanceId: 'studio' }), { status: 409 });
+  assert.equal((await hub.store.connect(second, exchange)).link.origin, second.origin);
 });

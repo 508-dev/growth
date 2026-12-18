@@ -844,9 +844,47 @@ test('pair workspaces, schedule across a shared brand slug, revoke and unlink', 
   await connect.locator('[name=origin]').fill(origin);
   await connect.locator('[name=code]').fill(await code.textContent());
   await invite.getByRole('button', { name: 'Hide code' }).click();
+  const mutations = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/workspaces/')) {
+      mutations.push(new URL(request.url()).pathname.split('/').at(-1));
+    }
+  });
+  const failState = (times = 1) => page.route('**/api/v1/state', route => route.fulfill({
+    status: 503, json: { error: { message: 'Planner temporarily unavailable.' } },
+  }), { times });
+  const retry = page.getByRole('button', { name: 'Retry loading' });
+  const feedback = page.locator('#workspace-settings .workspace-feedback');
+  await failState(2);
   await connect.locator('[type=submit]').click();
   await page.waitForSelector('[data-workspace-unlink]:enabled');
+  await retry.waitFor();
+  assert.match(await feedback.innerText(), /Workspace connected.*Refresh failed/);
+  await page.locator('#drawer').evaluate(node => { node.scrollTop = 0; });
+  await capture('workspaces-retry');
+  await retry.click();
+  await feedback.filter({ hasText: 'Planner temporarily unavailable' }).waitFor();
+  assert.ok(await retry.isVisible());
+  await retry.click();
+  await retry.waitFor({ state: 'hidden' });
+  assert.deepEqual(mutations, ['connect']);
   await page.click('#close-drawer');
+  await page.waitForSelector('#workspace-filter:enabled');
+
+  const file = join(hub.dir, 'workspaces.json');
+  const saved = await readFile(file);
+  await writeFile(file, '{');
+  await page.click('#refresh');
+  await page.locator('#workspace-view-status').filter({ hasText: 'Workspace storage is unavailable' }).waitFor();
+  assert.ok(await page.isHidden('#workspace-filter'));
+  await capture('workspaces-storage');
+  await page.locator('#queue .card').first().click();
+  await page.waitForSelector('#drawer[open]');
+  await page.click('#close-drawer');
+  await writeFile(file, saved);
+  await page.click('#refresh');
+  await page.waitForSelector('#workspace-filter:enabled');
+  assert.ok(await page.isHidden('#workspace-view-status'));
 
   async function select(label) {
     await page.selectOption('#workspace-filter', { label });
@@ -883,6 +921,20 @@ test('pair workspaces, schedule across a shared brand slug, revoke and unlink', 
   const remoteCard = page.locator('#queue .card').filter({ hasText: title });
   await remoteCard.waitFor();
   await capture('workspaces');
+  for (const [target, result] of [['#queue .card', '#drawer[open]'], ['#agenda .gap', '#idea-title']]) {
+    await failState();
+    await page.click('#refresh');
+    await page.locator('#workspace-view-status').filter({ hasText: 'last local snapshot' }).waitFor();
+    assert.equal(await remoteCard.count(), 0);
+    if (target === '#queue .card') await capture('workspaces-fallback');
+    await page.locator(target).first().click();
+    await page.waitForSelector(result);
+    assert.equal(await page.innerText('#workspace-filter option:checked'), 'Local workspace');
+    if (target === '#queue .card') await capture('workspaces-recovered');
+    await page.click('#close-drawer');
+    await select('All workspaces');
+    await remoteCard.waitFor();
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await capture('workspaces-mobile');
@@ -912,6 +964,12 @@ test('pair workspaces, schedule across a shared brand slug, revoke and unlink', 
   await select('Local workspace');
   await settings(page);
   await page.click('[data-workspace-unlink]');
+  await failState();
   await page.click('[data-workspace-confirm]');
+  await retry.waitFor();
+  assert.match(await feedback.innerText(), /Refresh failed/);
+  await retry.click();
+  await retry.waitFor({ state: 'hidden' });
   await page.locator('#workspace-filter').waitFor({ state: 'hidden' });
+  assert.deepEqual(mutations.filter(name => name === 'unlink'), ['unlink']);
 });

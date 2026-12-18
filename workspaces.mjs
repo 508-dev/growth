@@ -57,10 +57,16 @@ export function createWorkspaces({ dir, config, clock, HttpError, request = work
   const missing = () => new HttpError(404, 'not_found', 'Workspace resource not found.');
   const denied = () => new HttpError(403, 'forbidden', 'This action requires the local owner.');
 
-  async function exchange(origin, body) {
-    const result = await request({ origin, path: root + '/redeem', body });
+  async function exchange(origin, body, stage) {
+    const result = await request({ origin, path: root + '/' + stage, body });
     if (result.status === 403) {
-      throw new HttpError(403, 'agent_not_granted', 'The invitation does not allow an agent. Clear the assignment or request agent access.');
+      if (result.body?.error?.code === 'agent_not_granted') {
+        throw new HttpError(403, 'agent_not_granted', 'The invitation does not allow an agent. Clear the assignment or request agent access.');
+      }
+      if (result.body?.error?.code === 'setup_required') {
+        throw new HttpError(403, 'setup_required', 'Finish setting up the source workspace before pairing.');
+      }
+      throw new HttpError(403, 'pairing_forbidden', 'The source workspace refused pairing.');
     }
     if (result.status === 429) {
       throw new HttpError(429, 'rate_limited', 'Too many attempts. Wait a minute before trying again.');
@@ -119,6 +125,7 @@ export function createWorkspaces({ dir, config, clock, HttpError, request = work
 
   async function handle({ path, method, user, body, response }) {
     const route = path.slice(root.length);
+    if (route === '/inspect' && method === 'POST' && !user) return grants.inspect(body);
     if (route === '/redeem' && method === 'POST' && !user) return grants.redeem(body);
     if (user?.delegated || !['agent', 'owner'].includes(user?.role)) throw denied();
     if (!route && method === 'GET') return grants.info(user);
@@ -139,7 +146,7 @@ export function createWorkspaces({ dir, config, clock, HttpError, request = work
         } catch {
           throw new HttpError(400, 'invalid_origin', 'Use a public HTTPS workspace address without a path.');
         }
-        return grants.connect({ ...body, origin }, payload => exchange(origin, payload));
+        return grants.connect({ ...body, origin }, (payload, stage) => exchange(origin, payload, stage));
       }
       default: throw missing();
     }

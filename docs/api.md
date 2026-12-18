@@ -22,7 +22,9 @@ Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objec
 | POST `/workspaces/revoke` | Send `{id}` with a granting server’s pending or active grant ID. Returns `{ok:true}` |
 | POST `/workspaces/unlink` | Send `{id}` with a receiving server’s link ID. Returns `{ok:true}` |
 
-The receiving server exchanges the invitation once via `POST /workspaces/redeem` on the granting server. That endpoint uses the invitation as proof and accepts no Authorization header. Keep codes and redemption replies out of logs. Local owner keys are never sent across installations.
+The receiving server sends `{code,instanceId,requireAgent?}` to `POST /workspaces/inspect` on the granting server. This checks the invitation and returns only the source `{instanceId}`. The receiver checks for duplicate connections by that exact ID, including connections in progress under another hostname. It then sends the same fields plus `expectedInstanceId` to `POST /workspaces/redeem`. The source checks the invitation again before activating it. Both operations use the invitation as proof and reject Authorization headers. They share the limit of 20 invalid attempts per rolling minute. Valid invitations remain usable. Keep codes and redemption replies out of logs. Local owner keys are never sent across installations.
+
+If workspace storage cannot be read or validated, the local owner’s `/state` still returns the local planner. It omits `workspaces` and includes `workspaceError` with code `workspace_storage_unavailable` and a message. Workspace operations and delegated authentication require valid storage.
 
 For remote work, prefix the usual editorial path with `/workspaces/{linkId}`. For example, an assigned agent can use its existing local key to list links, request `GET /api/v1/workspaces/{linkId}/state`, then create an idea and draft with `POST /api/v1/workspaces/{linkId}/ideas` and `POST /api/v1/workspaces/{linkId}/drafts`. The agent uses a separate credential at the source. Its human owner’s review and delivery permissions do not apply. Replacing the agent’s local key breaks the assignment.
 

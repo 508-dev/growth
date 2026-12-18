@@ -77,6 +77,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
 
   const drawer = panel.closest('dialog');
   let pending = false;
+  let plannerRefreshPending = false;
   let confirmation = null;
   const dirtyForms = new Set();
 
@@ -216,7 +217,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
     dirtyForms.delete(invite);
     onGuardChange();
     if (displayedInvite) reveal(code, true);
-    await updateAfterMutation('Invitation created.');
+    await refreshWorkspaceSettings('Invitation created.');
   }).disabled = !brands.length;
   invite.append(codeBox);
 
@@ -261,7 +262,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
     updateOriginHint();
     dirtyForms.delete(connect);
     onGuardChange();
-    await updateAfterMutation('Workspace connected.', true);
+    await refreshWorkspaceSettings('Workspace connected.', true);
   });
 
   function recordList(title, items, action) {
@@ -299,9 +300,9 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
       confirmation = null;
       if (revoke) {
         if (displayedInvite?.name === item.name && displayedInvite.expiresAt === item.expiresAt) hideCode();
-        await updateAfterMutation('Grant revoked.');
+        await refreshWorkspaceSettings('Grant revoked.');
       } else {
-        await updateAfterMutation('Workspace unlinked.', true);
+        await refreshWorkspaceSettings('Workspace unlinked.', true);
       }
     }), 'primary');
     accept.dataset.workspaceConfirm = '';
@@ -318,13 +319,16 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
     prompt.querySelector('button').focus();
   }
 
-  async function updateAfterMutation(message, linkChanged = false) {
+  async function refreshWorkspaceSettings(message = '', linkChanged = false) {
+    plannerRefreshPending ||= linkChanged;
     const refreshes = [refreshRecords()];
-    if (linkChanged) refreshes.push(Promise.resolve().then(onChange));
+    if (plannerRefreshPending) refreshes.push(Promise.resolve().then(onChange));
     const results = await Promise.allSettled(refreshes);
+    if (results[1]?.status === 'fulfilled') plannerRefreshPending = false;
     const failed = results.find((result) => result.status === 'rejected');
-    feedback(failed ? message + ' Refresh failed. ' + (failed.reason?.message || '') : message, Boolean(failed), Boolean(failed) || linkChanged);
-    if (failed) retry.hidden = false;
+    retry.hidden = !failed;
+    feedback(failed ? [message, 'Refresh failed.', failed.reason?.message].filter(Boolean).join(' ') : message,
+      Boolean(failed), Boolean(failed) || linkChanged);
   }
 
   async function refreshRecords() {
@@ -338,19 +342,10 @@ export function mountWorkspaceSettings({ container, brands, api, onChange, onGua
     records.replaceChildren(recordsHeading, lists);
     jump.hidden = !grants.length && !links.length;
     confirmation = null;
-    retry.hidden = true;
   }
 
   function load() {
-    run(async () => {
-      try {
-        await refreshRecords();
-        feedback('');
-      } catch (error) {
-        retry.hidden = false;
-        throw error;
-      }
-    });
+    run(() => refreshWorkspaceSettings());
   }
 
   load();

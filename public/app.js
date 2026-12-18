@@ -166,7 +166,7 @@ async function refresh(updatePanel = true) {
     }
     if (workspaceView === localView) {
       state = next;
-      workspaceStatus(linksUnavailable ? 'Connected workspaces are unavailable. Refresh to try again.' : '');
+      workspaceStatus(next.workspaceError?.message || (linksUnavailable ? 'Connected workspaces are unavailable. Refresh to try again.' : ''));
     } else if (workspaceView === combinedView) {
       workspaceStatus('Loading connected workspaces…');
       const results = await Promise.allSettled(links.map(async (link) => [link.id, link.name, await loadRemote(link, next.user)]));
@@ -190,10 +190,16 @@ async function refresh(updatePanel = true) {
   } catch (error) {
     if (session !== sessionVersion) return;
     if (workspaceView !== localView) {
-      targets.clear();
-      state = workspaceView === combinedView ? combineStates(localState, []).state : emptyWorkspace(state.user);
+      if (workspaceView === combinedView) {
+        ({ state, targets } = combineStates(localState, []));
+      } else {
+        targets.clear();
+        state = emptyWorkspace(state.user);
+      }
       get('drawer').close();
-      workspaceStatus(error.message || 'Workspace unavailable. Refresh to try again.');
+      workspaceStatus(workspaceView === combinedView
+        ? 'Showing the last local snapshot. Open an item to reload it or refresh to see all workspaces.'
+        : error.message || 'Workspace unavailable. Refresh to try again.');
       render();
     }
     throw error;
@@ -254,7 +260,10 @@ setInterval(async () => {
     const changed = JSON.stringify({ ...state, now: next.now }) !== JSON.stringify(next) ||
       next.brands.some(({ timezone }) => localDate(state.now, timezone) !== localDate(next.now, timezone));
     localState = state = next;
-    if (next.user.role === 'owner') links = next.workspaces || [];
+    if (next.user.role === 'owner') {
+      links = next.workspaces || [];
+      workspaceStatus(next.workspaceError?.message || '');
+    }
     if (changed) render();
   } catch {
     // Leave the current workspace intact during a transient network outage.
@@ -1361,7 +1370,10 @@ async function openFederation() {
   assistantGuard = mountWorkspaceSettings({
     container: workspaceSettings, brands: state.brands, api: localApi,
     onGuardChange: updateGuard,
-    onChange: async () => { await refresh(false); },
+    onChange: async () => {
+      await refresh(false);
+      if (localState.workspaceError) throw new Error(localState.workspaceError.message);
+    },
   });
   updateGuard();
   try {

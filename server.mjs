@@ -266,7 +266,14 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     } : {};
     const identity = { name: user.name, role: user.role };
     if (user.role === 'delegate') identity.permissions = user.permissions;
-    if (user.role === 'owner' && workspaces) accounts.workspaces = workspaces.info(user).links;
+    if (user.role === 'owner' && workspaces) {
+      try {
+        accounts.workspaces = workspaces.info(user).links;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.code !== 'workspace_storage_unavailable') throw error;
+        accounts.workspaceError = { code: error.code, message: error.message };
+      }
+    }
     return {
       ...base, user: identity, brands, networks: catalog.networks,
       ...accounts, ideas, drafts, activity, gaps,
@@ -504,10 +511,10 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     }
     if (admin && !admin.claimed()) throw new HttpError(403, 'setup_required', 'Set up this instance first.');
     const method = request.method;
-    if (path === '/api/v1/workspaces/redeem' && method === 'POST') {
+    if (method === 'POST' && ['/api/v1/workspaces/inspect', '/api/v1/workspaces/redeem'].includes(path)) {
       if (!workspaces) missing();
       if (request.headers.authorization !== undefined) {
-        throw new HttpError(403, 'forbidden', 'Redeem requires an invitation code.');
+        throw new HttpError(403, 'forbidden', 'Pairing requires an invitation code.');
       }
       return workspaces.handle({ path, method, body: await readJson(request), response });
     }

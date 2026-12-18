@@ -91,7 +91,7 @@ To replace a lost owner token, use the same stopped-app procedure with `node cli
 
 ### Work with another team’s posts
 
-For example, the owner of Harbour Studio can let Alex at River House schedule posts for Tide Atlas. Both installations need a claimed owner and a version of Postbox with workspace support. The receiving server must be able to reach the granting server directly over public HTTPS.
+For example, the owner of Harbour Studio can let Alex at River House schedule posts for Tide Atlas. Both installations need a claimed owner and a version of Postbox that supports invitation inspection. The receiving server must be able to reach the granting server directly over public HTTPS.
 
 1. At Harbour Studio, open **Settings → Connected Postbox instances**. In [Invite a workspace](images/workspaces-invite.png), enter an audit label such as **Alex via River House** and choose the brands to share. Select only the permissions you want to grant.
 2. Choose **Create invitation**. Share the single-use code privately with the receiving owner. It expires in 15 minutes. Anyone with the code can redeem it during that time.
@@ -109,6 +109,8 @@ For example, the owner of Harbour Studio can let Alex at River House schedule po
 | Agent access | Let one explicitly assigned receiving agent read the shared brands and create ideas and new drafts. Its activity adds ` (agent)` to the label |
 
 Choose a different audit label for each recipient. The receiving owner acts under that label. A connection grants no access to another workspace through this one. Archiving, provider and brand administration, assistant use, and grant management stay local. Scheduling never sends a post on its own.
+
+If the source moved to a new hostname, unlink its old address before connecting again. A duplicate connection leaves the invitation usable until it expires. If a connection or unlink succeeds but the planner fails to refresh, choose [Retry loading](images/workspaces-retry.png) to reload without repeating the change. In [All workspaces](images/workspaces-fallback.png), opening a cached local item [reloads it locally](images/workspaces-recovered.png). A [workspace storage warning](images/workspaces-storage.png) means local work can continue while the operator checks the file, its permissions and the instance ID. Preserve the original file and check backups before making repairs.
 
 **To stop access**, choose **Revoke** on the granting server. This invalidates a pending code or blocks future requests for that grant, including agent access. It cannot cancel an already accepted provider request. **Unlink** on the receiving server removes its saved connection only. Revoke and pair again to change scope. If pairing was interrupted, inspect outgoing grants and revoke any unused grant before issuing another invitation.
 

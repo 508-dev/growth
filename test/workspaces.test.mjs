@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -82,7 +82,7 @@ async function fixture(t, sourceOptions = {}) {
       assert.equal(result.status, status, path + ' (' + (result.body.error?.code ?? 'response') + ')');
       return result.body;
     }
-    return { api, raw, instanceId: config.instanceId };
+    return { api, raw, dir, instanceId: config.instanceId };
   }
 
   const source = await instance(sourceOrigin, [
@@ -240,7 +240,8 @@ test('requires explicit agent assignment and uses a separate creation-only crede
   const refused = await hub.raw('workspaces/connect', {
     body: { name: 'Refused assignment', origin: sourceOrigin, code: withoutAgent.code, agentName },
   });
-  assert.ok(refused.status >= 400 && refused.status < 500);
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body.error.code, 'agent_not_granted');
   assert.deepEqual((await hub.api('workspaces')).links, []);
 
   const unassigned = (await connect((await invite(['agent'])).code)).link;
@@ -435,4 +436,72 @@ test('hub rejects inconsistent remote data and never repeats an unconfirmed muta
   assert.match(error.message, /before trying again/);
   assert.equal(mutations, 1);
   assert.equal((await source.api('state')).drafts[0].status, 'review');
+});
+
+test('inspection requires the invitation alone and discloses only the source ID', async t => {
+  const { source, hub, invite, connect, forwarded } = await fixture(t);
+  const { code } = await invite(['review']);
+  const body = { code, instanceId: hub.instanceId };
+  await source.api('workspaces/inspect', { body, status: 403 });
+  await source.api('workspaces/inspect', { body: { ...body, code: 'invalid' }, token: null, status: 400 });
+  assert.deepEqual(await source.api('workspaces/inspect', { body, token: null }), { instanceId: source.instanceId });
+  assert.equal((await source.api('workspaces')).grants[0].status, 'pending');
+  await connect(code);
+  assert.deepEqual(forwarded.map(r => r.path), ['/api/v1/workspaces/inspect', '/api/v1/workspaces/redeem']);
+  assert.ok(forwarded.every(r => !r.token));
+  await source.api('workspaces/inspect', { body, token: null, status: 400 });
+});
+
+test('pairing distinguishes setup from generic refusals without echoing remote messages', async t => {
+  const { invite, instance } = await fixture(t);
+  let reason = 'setup_required';
+  const hub = await instance('https://client.example', [{ id: 'local', name: 'Home', timezone: 'UTC' }], {
+    async workspaceRequest() {
+      return { status: 403, body: { error: { code: reason, message: 'private fixture details' } } };
+    },
+  });
+  const body = { name: 'Studio', origin: sourceOrigin, code: (await invite([])).code };
+  for (const [code, pattern] of [['setup_required', /setting up/], ['pairing_forbidden', /refused pairing/]]) {
+    const result = await hub.api('workspaces/connect', { body, status: 403 });
+    assert.equal(result.error.code, code);
+    assert.match(result.error.message, pattern);
+    assert.doesNotMatch(result.error.message, /agent|private/);
+    reason = 'unexpected';
+  }
+});
+
+test('damaged storage leaves local drafts usable but blocks delegated access and forwarding until restored', async t => {
+  const { source, hub, invite, connect, forwarded } = await fixture(t);
+  const { link } = await connect((await invite(['draft'])).code);
+  const token = forwarded.at(-1).result.body.token;
+  for (const host of [source, hub]) {
+    const row = await draft(host.api, await idea(host.api, host === hub ? 'hub' : 'studio'));
+    const file = join(host.dir, 'workspaces.json');
+    const original = await readFile(file);
+    await rename(file, file + '.saved');
+    for (const damaged of ['{', JSON.stringify({ instanceId: host.instanceId, links: [null], grants: [] }), null]) {
+      if (damaged === null) await mkdir(file);
+      else await writeFile(file, damaged, { mode: 0o600 });
+      const snapshot = await host.api('state');
+      assert.equal(snapshot.drafts[0].id, row.id);
+      assert.equal(snapshot.workspaceError.code, 'workspace_storage_unavailable');
+      assert.ok(!Object.hasOwn(snapshot, 'workspaces'));
+      assert.ok(!JSON.stringify(snapshot).includes(host.dir));
+      await host.api('workspaces', { status: 503 });
+      if (host === source) {
+        await source.api('state', { token, status: 503 });
+        await source.api('workspaces/redeem', { token: null, body: {}, status: 503 });
+      } else {
+        const count = forwarded.length;
+        await remote(hub, link)('state', { status: 503 });
+        assert.equal(forwarded.length, count);
+      }
+      if (damaged === null) await rmdir(file);
+      else await rm(file);
+    }
+    await rename(file + '.saved', file);
+    assert.deepEqual(await readFile(file), original);
+    assert.equal((await host.api('state')).workspaceError, undefined);
+    assert.equal((await remote(hub, link)('state')).instanceId, source.instanceId);
+  }
 });

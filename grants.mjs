@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writePrivate } from './admin.mjs';
+import { isInstanceId } from './config.mjs';
 
 const allowedPermissions = ['draft', 'review', 'deliver', 'publish', 'agent'];
 const agentSuffix = ' (agent)';
@@ -21,6 +22,18 @@ const isList = (value, check) => Array.isArray(value) && new Set(value).size ===
   && [...value].every(check);
 const isPermissions = value => isList(value, permission => allowedPermissions.includes(permission));
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const isRecord = item => isObject(item) && typeof item.id === 'string' && /^[a-f0-9-]{36}$/.test(item.id)
+  && isLabel(item.name) && isList(item.brandIds, isBrandId) && item.brandIds.length > 0 && isPermissions(item.permissions);
+const isTimestamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const isGrant = item => isRecord(item) && isTimestamp(item.createdAt) && isTimestamp(item.expiresAt)
+  && (item.status === 'pending' ? isHash(item.codeHash)
+    : item.status === 'active' && isInstanceId(item.hubInstanceId) && isHash(item.tokenHash)
+      && (item.permissions.includes('agent') ? isHash(item.agentTokenHash) : item.agentTokenHash === undefined));
+const isLink = item => isRecord(item) && isOrigin(item.origin) && isInstanceId(item.instanceId) && isSecret(item.token)
+  && (item.agentName === null ? item.agentToken === undefined && item.agentTokenHash === undefined
+    : isLabel(item.agentName) && item.permissions.includes('agent') && isSecret(item.agentToken)
+      && item.token !== item.agentToken && isHash(item.agentTokenHash));
 
 function isOrigin(value) {
   if (typeof value !== 'string') return false;
@@ -44,7 +57,11 @@ export function createGrants({ dir, config, clock, HttpError }) {
   const path = join(dir, 'workspaces.json');
   const instanceId = config.instanceId;
   const connecting = new Set();
+  const connectingIds = new Set();
   let invalidAttempts = [];
+  let pendingHashes;
+  const unavailable = () => new HttpError(503, 'workspace_storage_unavailable',
+    'Workspace storage is unavailable. Check workspaces.json and refresh.');
 
   function read() {
     let state;
@@ -52,16 +69,22 @@ export function createGrants({ dir, config, clock, HttpError }) {
       state = JSON.parse(readFileSync(path, 'utf8'));
     } catch (error) {
       if (error.code === 'ENOENT') return { instanceId, grants: [], links: [] };
-      throw error;
+      throw unavailable();
     }
-    if (state?.instanceId !== instanceId || !Array.isArray(state.grants) || !Array.isArray(state.links)) {
-      throw new Error('Invalid workspace storage for this instance.');
+    if (state?.instanceId !== instanceId || !Array.isArray(state.grants) || !state.grants.every(isGrant)
+      || !Array.isArray(state.links) || !state.links.every(isLink)) {
+      throw unavailable();
     }
     return state;
   }
 
   function save(state) {
     writePrivate(path, JSON.stringify(state) + '\n');
+    if (pendingHashes) indexPending(state);
+  }
+
+  function indexPending(state) {
+    pendingHashes = new Set(state.grants.filter(grant => grant.status === 'pending').map(grant => grant.codeHash));
   }
 
   const isLocalOwner = user => user?.role === 'owner' && !user.delegated;
@@ -106,25 +129,41 @@ export function createGrants({ dir, config, clock, HttpError }) {
     return { code, expiresAt };
   }
 
-  function redeem(body) {
+  function checkInvitation(body) {
     const now = clock().getTime();
     invalidAttempts = invalidAttempts.filter(at => at > now - attemptWindow);
-    if (invalidAttempts.length >= attemptLimit) {
-      throw new HttpError(429, 'rate_limited', 'Too many workspace redemption attempts.');
-    }
-    const state = read();
     const codeHash = isSecret(body?.code) && hash(body.code);
-    const grant = codeHash && isLabel(body.instanceId) && body.instanceId !== instanceId
+    // During throttling, reject guesses without touching disk. A possible match
+    // still has to pass every check against fresh storage, including on redeem.
+    const limited = invalidAttempts.length >= attemptLimit;
+    const rateLimit = () => new HttpError(429, 'rate_limited', 'Too many workspace redemption attempts.');
+    if (limited && !pendingHashes.has(codeHash)) throw rateLimit();
+    if (!limited) pendingHashes = undefined;
+    const state = read();
+    const grant = codeHash && isInstanceId(body.instanceId) && body.instanceId !== instanceId
       && state.grants.find(grant => grant.status === 'pending' && grant.codeHash === codeHash
         && Date.parse(grant.expiresAt) > now);
     if (!grant) {
+      if (limited) throw rateLimit();
       invalidAttempts.push(now);
+      if (invalidAttempts.length === attemptLimit) indexPending(state);
       throw new HttpError(400, 'invalid_code', 'Workspace invitation is invalid or expired.');
     }
     if (body.requireAgent !== undefined && typeof body.requireAgent !== 'boolean') throw badRequest();
     if (body.requireAgent && !grant.permissions.includes('agent')) {
       throw new HttpError(403, 'agent_not_granted', 'Source did not grant agent access.');
     }
+    return { state, grant };
+  }
+
+  function inspect(body) {
+    checkInvitation(body);
+    return { instanceId };
+  }
+
+  function redeem(body) {
+    const { state, grant } = checkInvitation(body);
+    if (body.expectedInstanceId !== undefined && body.expectedInstanceId !== instanceId) throw conflict();
     const token = secret();
     const agentToken = grant.permissions.includes('agent') ? secret() : undefined;
     delete grant.codeHash;
@@ -147,7 +186,7 @@ export function createGrants({ dir, config, clock, HttpError }) {
   }
 
   function authenticate(tokenHash) {
-    if (typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash)) return null;
+    if (!isHash(tokenHash)) return null;
     const grant = read().grants.find(grant => grant.status === 'active'
       && (grant.tokenHash === tokenHash || grant.agentTokenHash === tokenHash));
     if (!grant) return null;
@@ -178,17 +217,28 @@ export function createGrants({ dir, config, clock, HttpError }) {
     if (state.links.length + connecting.size >= linkLimit || connecting.has(origin)
       || state.links.some(link => link.origin === origin)) throw conflict();
     connecting.add(origin);
+    let reservedId;
     try {
       let remote;
       try {
-        remote = await exchange({ code, instanceId, ...(agent && { requireAgent: true }) });
+        const payload = { code, instanceId, ...(agent && { requireAgent: true }) };
+        const identity = await exchange(payload, 'inspect');
+        if (!isObject(identity) || Object.keys(identity).length !== 1 || !isInstanceId(identity.instanceId)) {
+          throw new HttpError(502, 'invalid_workspace_response', 'Source returned an invalid workspace identity.');
+        }
+        const sourceId = identity.instanceId;
+        if (sourceId === instanceId || connectingIds.has(sourceId)
+          || read().links.some(link => link.instanceId === sourceId)) throw conflict();
+        connectingIds.add(sourceId);
+        reservedId = sourceId;
+        remote = await exchange({ ...payload, expectedInstanceId: sourceId }, 'redeem');
       } catch (error) {
         if (error instanceof HttpError) throw error;
         throw new HttpError(502, 'workspace_exchange_failed', 'Workspace invitation could not be redeemed.');
       }
 
       if (!isObject(remote) || Object.keys(remote).some(key => !redeemFields.includes(key))
-        || !isLabel(remote.instanceId) || !isList(remote.brandIds, isBrandId)
+        || remote.instanceId !== reservedId || !isList(remote.brandIds, isBrandId)
         || !remote.brandIds.length || !isPermissions(remote.permissions) || !isSecret(remote.token)
         || (remote.permissions.includes('agent')
           ? !isSecret(remote.agentToken) || remote.agentToken === remote.token
@@ -212,11 +262,12 @@ export function createGrants({ dir, config, clock, HttpError }) {
       return { link: publicLink(link) };
     } finally {
       connecting.delete(origin);
+      if (reservedId !== undefined) connectingIds.delete(reservedId);
     }
   }
 
   return {
-    info, invite, redeem, authenticate, access, connect,
+    info, invite, inspect, redeem, authenticate, access, connect,
     revoke: body => remove(body, 'grants'),
     unlink: body => remove(body, 'links'),
   };
