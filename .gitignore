@@ -10,6 +10,7 @@ config.json.new
 provider-tokens/
 inference.json*
 peers.json
+workspaces.json*
 setup-code*.json
 postgres.enabled
 service.lock

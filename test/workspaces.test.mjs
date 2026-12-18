@@ -393,3 +393,46 @@ test('requires separate publish permission and explicit confirmation for mocked 
   const state = await source.api('state');
   assert.equal(state.activity.find(entry => entry.action === 'publish_resolve_found')?.actor, grantName);
 });
+
+test('hub rejects inconsistent remote data and never repeats an unconfirmed mutation', async t => {
+  const { source, invite, instance } = await fixture(t);
+  const item = await idea(source.api);
+  const row = await draft(source.api, item);
+  let transform = () => {};
+  let mutations = 0;
+  const hub = await instance('https://planner.example', [{ id: 'local', name: 'Home', timezone: 'UTC' }], {
+    async workspaceRequest({ path, token, body }) {
+      const result = await source.raw(path.slice('/api/v1/'.length), { token, role: 'anonymous', body });
+      if (path.endsWith('/state')) transform(result.body);
+      if (path.endsWith('/submit')) {
+        mutations++;
+        throw new Error('Response lost');
+      }
+      return result;
+    },
+  });
+  const { code } = await invite(['draft']);
+  const { link } = await hub.api('workspaces/connect', {
+    body: { name: 'Partner', origin: sourceOrigin, code },
+  });
+  const api = remote(hub, link);
+  assert.equal((await api('state')).drafts[0].id, row.id);
+  for (const change of [
+    state => { state.instanceId = 'replaced'; },
+    state => { state.user.role = 'owner'; },
+    state => { state.user.permissions.push('publish'); },
+    state => { state.brands.push({ ...state.brands[0], id: 'hidden' }); },
+    state => { state.brands[0].channels[0].unit = 'unknown'; },
+    state => { state.drafts[0].channel = 'absent'; },
+    state => { state.drafts[0].scheduledDate = '2030-01-01'; },
+    state => { state.activity[0].at = 'not a date'; },
+  ]) {
+    transform = change;
+    const { error } = await api('state', { status: 502 });
+    assert.equal(error.code, 'workspace_unavailable');
+  }
+  const { error } = await action(api, row, 'submit', {}, 502);
+  assert.match(error.message, /before trying again/);
+  assert.equal(mutations, 1);
+  assert.equal((await source.api('state')).drafts[0].status, 'review');
+});
