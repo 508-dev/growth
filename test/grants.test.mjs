@@ -56,8 +56,12 @@ test('redeems once, binds the hub agent to its local identity, and revokes acros
   assert.deepEqual(hub.store.info({ ...agent, tokenHash: digest('rotated') }), { links: [] });
   assert.deepEqual(hub.store.info({ ...agent, name: 'wrong-name' }), { links: [] });
   assert.throws(() => hub.store.access({ ...agent, delegated: true }, link.id), { status: 404 });
-  assert.equal(hub.store.access(owner, link.id).token, credentials.token);
-  assert.equal(hub.store.access(agent, link.id).token, credentials.agentToken);
+  assert.deepEqual(hub.store.access(owner, link.id), {
+    origin, token: credentials.token, instanceId: 'source', brandIds: ['fixture'], permissions: ['review', 'agent'],
+  });
+  assert.deepEqual(hub.store.access(agent, link.id), {
+    origin, token: credentials.agentToken, instanceId: 'source', brandIds: ['fixture'], permissions: [],
+  });
   assert.deepEqual(source.store.authenticate(digest(credentials.token)), {
     name: 'Alex via Studio', role: 'delegate', brandIds: ['fixture'], permissions: ['review', 'agent'], delegated: true,
   });

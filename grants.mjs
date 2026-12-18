@@ -160,7 +160,11 @@ export function createGrants({ dir, config, clock, HttpError }) {
   function access(user, id) {
     const link = read().links.find(link => link.id === id);
     if (!link || (!isLocalOwner(user) && !eligible(user, link))) throw notFound();
-    return { origin: link.origin, token: isLocalOwner(user) ? link.token : link.agentToken, instanceId: link.instanceId };
+    const owner = isLocalOwner(user);
+    return {
+      origin: link.origin, token: owner ? link.token : link.agentToken, instanceId: link.instanceId,
+      brandIds: link.brandIds, permissions: owner ? link.permissions : [],
+    };
   }
 
   async function connect(body, exchange) {
