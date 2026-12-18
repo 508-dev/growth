@@ -17,7 +17,7 @@ const digest = token => createHash('sha256').update(token).digest('hex');
 const origin = 'https://studio.example';
 const owner = { role: 'owner' };
 const agent = { role: 'agent', name: 'fixture-agent', tokenHash: digest('fixture-agent') };
-const invitation = { name: 'Alex', brandIds: ['fixture'], permissions: ['review', 'agent'] };
+const invitation = { name: 'Alex via Studio', brandIds: ['fixture'], permissions: ['review', 'agent'] };
 
 function fixture(t, instanceId) {
   const dir = mkdtempSync(join(tmpdir(), 'postbox-grants-'));
@@ -36,7 +36,7 @@ test('redeems once, binds the hub agent to its local identity, and revokes acros
   assert.equal(source.store.info(owner).grants[0].status, 'pending');
   let credentials;
   const { link } = await hub.store.connect({ name: 'Studio', origin, code, agentName: agent.name }, body => {
-    assert.deepEqual(body, { code, instanceId: 'hub' });
+    assert.deepEqual(body, { code, instanceId: 'hub', requireAgent: true });
     credentials = source.store.redeem(body);
     return credentials;
   });
@@ -50,6 +50,7 @@ test('redeems once, binds the hub agent to its local identity, and revokes acros
   assert.equal(statSync(source.path).mode & 0o777, 0o600);
   assert.equal(statSync(hub.path).mode & 0o777, 0o600);
   const sourceData = readFileSync(source.path, 'utf8');
+  assert.equal(JSON.parse(sourceData).grants[0].hubInstanceId, 'hub');
   for (const value of [code, credentials.token, credentials.agentToken]) assert.ok(!sourceData.includes(value));
   assert.deepEqual(hub.open().info(agent), { links: [link] });
   assert.deepEqual(hub.store.info({ ...agent, tokenHash: digest('rotated') }), { links: [] });
@@ -58,10 +59,10 @@ test('redeems once, binds the hub agent to its local identity, and revokes acros
   assert.equal(hub.store.access(owner, link.id).token, credentials.token);
   assert.equal(hub.store.access(agent, link.id).token, credentials.agentToken);
   assert.deepEqual(source.store.authenticate(digest(credentials.token)), {
-    name: 'Alex via hub', role: 'delegate', brandIds: ['fixture'], permissions: ['review', 'agent'], delegated: true,
+    name: 'Alex via Studio', role: 'delegate', brandIds: ['fixture'], permissions: ['review', 'agent'], delegated: true,
   });
   assert.deepEqual(source.store.authenticate(digest(credentials.agentToken)), {
-    name: 'Alex via hub (agent)', role: 'agent', brandIds: ['fixture'], permissions: [], delegated: true,
+    name: 'Alex via Studio (agent)', role: 'agent', brandIds: ['fixture'], permissions: [], delegated: true,
   });
   assert.deepEqual(hub.open().unlink({ id: link.id }), { ok: true });
   assert.throws(() => hub.store.access(owner, link.id), { status: 404 });
@@ -74,6 +75,9 @@ test('rejects malformed invitations, expires pending grants, and throttles guess
   const { store, advance } = fixture(t, 'source');
   for (const fields of [{ permissions: ['archive'] }, { permissions: ['agent', 'agent'] }, { brandIds: ['missing'] }, { brandIds: [] }]) {
     assert.throws(() => store.invite({ ...invitation, ...fields }), { status: 400 });
+  }
+  for (const name of ['System', 'SYSTEM', 'Fixture-Agent', 'Alex (agent)', 'Alex (Agent)']) {
+    assert.throws(() => store.invite({ ...invitation, name }), { status: 400 });
   }
   const old = store.invite(invitation);
   advance(15 * 60_000);
@@ -123,4 +127,29 @@ test('reserves the origin and last link slot during exchange', async t => {
   exchange.resolve(remote);
   await pending;
   assert.equal(store.info(owner).links.length, 8);
+});
+
+test('refuses an agent mismatch before consuming the invitation and preserves sanitized exchange errors', async t => {
+  const source = fixture(t, 'source');
+  const hub = fixture(t, 'hub');
+  const { code } = source.store.invite({ ...invitation, permissions: ['draft'] });
+  const body = { name: 'Studio', origin, code };
+  let refusal;
+  await assert.rejects(hub.store.connect({ ...body, agentName: agent.name }, request => {
+    assert.deepEqual(request, { code, instanceId: 'hub', requireAgent: true });
+    try {
+      return source.store.redeem(request);
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  }), error => error === refusal && error.status === 403 && error.code === 'agent_not_granted');
+  assert.equal(source.store.info(owner).grants[0].status, 'pending');
+  assert.deepEqual(hub.store.info(owner).links, []);
+  const { link } = await hub.store.connect(body, request => {
+    assert.deepEqual(request, { code, instanceId: 'hub' });
+    return source.store.redeem(request);
+  });
+  assert.equal(link.agentName, null);
+  assert.equal(source.store.info(owner).grants[0].status, 'active');
 });

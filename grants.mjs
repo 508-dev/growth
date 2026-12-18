@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { writePrivate } from './admin.mjs';
 
 const allowedPermissions = ['draft', 'review', 'deliver', 'publish', 'agent'];
+const agentSuffix = ' (agent)';
 const inviteLifetime = 15 * 60_000;
 const attemptWindow = 60_000;
 const attemptLimit = 20;
@@ -91,6 +92,9 @@ export function createGrants({ dir, config, clock, HttpError }) {
       throw badRequest();
     }
     const { name, brandIds, permissions } = body;
+    const normalized = name.toLowerCase();
+    if (normalized === 'system' || normalized.endsWith(agentSuffix)
+      || config.users.some(user => user.name?.toLowerCase() === normalized)) throw badRequest();
     const now = clock().getTime();
     const createdAt = new Date(now).toISOString();
     const expiresAt = new Date(now + inviteLifetime).toISOString();
@@ -116,6 +120,10 @@ export function createGrants({ dir, config, clock, HttpError }) {
     if (!grant) {
       invalidAttempts.push(now);
       throw new HttpError(400, 'invalid_code', 'Workspace invitation is invalid or expired.');
+    }
+    if (body.requireAgent !== undefined && typeof body.requireAgent !== 'boolean') throw badRequest();
+    if (body.requireAgent && !grant.permissions.includes('agent')) {
+      throw new HttpError(403, 'agent_not_granted', 'Source did not grant agent access.');
     }
     const token = secret();
     const agentToken = grant.permissions.includes('agent') ? secret() : undefined;
@@ -144,7 +152,7 @@ export function createGrants({ dir, config, clock, HttpError }) {
       && (grant.tokenHash === tokenHash || grant.agentTokenHash === tokenHash));
     if (!grant) return null;
     const agent = grant.agentTokenHash === tokenHash;
-    const name = `${grant.name} via ${grant.hubInstanceId}${agent ? ' (agent)' : ''}`;
+    const name = `${grant.name}${agent ? agentSuffix : ''}`;
     return { name, role: agent ? 'agent' : 'delegate', brandIds: grant.brandIds,
       permissions: agent ? [] : grant.permissions, delegated: true };
   }
@@ -169,8 +177,9 @@ export function createGrants({ dir, config, clock, HttpError }) {
     try {
       let remote;
       try {
-        remote = await exchange({ code, instanceId });
-      } catch {
+        remote = await exchange({ code, instanceId, ...(agent && { requireAgent: true }) });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
         throw new HttpError(502, 'workspace_exchange_failed', 'Workspace invitation could not be redeemed.');
       }
 
