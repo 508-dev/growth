@@ -64,7 +64,7 @@ export function combineStates(local, remotes) {
     };
     for (const network of snapshot.networks) networks.set(network.id, network);
     combined.brands.push(...snapshot.brands.map((brand) => ({
-      ...register('brands', brand), name: brand.name + ' · ' + name, overview: true,
+      ...register('brands', brand), name: brand.name + ' · ' + name,
     })));
     combined.ideas.push(...snapshot.ideas.map((idea) => ({
       ...register('ideas', idea), brandId: key(idea.brandId),

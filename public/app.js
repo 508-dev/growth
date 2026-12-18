@@ -109,7 +109,7 @@ async function localApi(path, payload, signal) {
 function api(path, payload) {
   if (workspaceView === localView) return localApi(path, payload);
   const action = /^\/drafts\/([^/]+)\/([a-z_]+)$/.exec(path);
-  const allowed = payload !== undefined && (action
+  const allowed = payload !== undefined && state.brands.length > 0 && (action
     ? mayAct(state, state.drafts.find(({ id }) => encodeURIComponent(id) === action[1]), action[2])
     : ['/ideas', '/drafts'].includes(path) && mayCreate(state));
   if (workspaceView === combinedView || !allowed) throw new Error('This workspace does not allow that action.');
@@ -126,10 +126,12 @@ function currentLink() {
   return links.find(({ id }) => id === workspaceView);
 }
 
-function emptyWorkspace() {
-  return { ...localState, brands: [], ideas: [], drafts: [], activity: [], user: {
-    name: currentLink()?.name || 'Workspace', role: 'delegate', permissions: [],
-  }};
+function emptyWorkspace(user = {
+  name: currentLink()?.name || 'Workspace',
+  role: localState.user.role === 'agent' ? 'agent' : 'delegate',
+  permissions: [],
+}) {
+  return { now: localState.now, networks: [], brands: [], ideas: [], drafts: [], activity: [], user };
 }
 
 async function loadRemote(link, user) {
@@ -150,6 +152,7 @@ async function refresh(updatePanel = true) {
         eligible = (await localApi('/workspaces')).links || [];
       } catch (error) {
         linksUnavailable = error.status !== 404;
+        if (linksUnavailable && workspaceView !== localView) throw error;
       }
     }
     if (session !== sessionVersion) return;
@@ -186,7 +189,7 @@ async function refresh(updatePanel = true) {
     if (session !== sessionVersion) return;
     if (workspaceView !== localView) {
       targets.clear();
-      state = workspaceView === combinedView ? combineStates(localState, []).state : emptyWorkspace();
+      state = workspaceView === combinedView ? combineStates(localState, []).state : emptyWorkspace(state.user);
       get('drawer').close();
       workspaceStatus('Workspace unavailable. Refresh to try again.');
       render();
@@ -392,11 +395,11 @@ function inView(brand, view) {
 function renderBrandFilter() {
   const filter = get('brand-filter');
   const separate = state.brands.filter((brand) => brand.overview === false).length;
-  const mixed = separate > 0 && separate < state.brands.length;
+  const showOverview = separate > 0 && (workspaceView === combinedView || separate < state.brands.length);
   const entries = state.brands.map(({ id, name }) => [id, name]);
-  if (state.brands.length > 1) {
+  if (state.brands.length > 1 || showOverview) {
     const all = [allBrandsView, 'All brands'];
-    if (mixed) entries.unshift([overviewView, 'Overview'], all);
+    if (showOverview) entries.unshift([overviewView, 'Overview'], all);
     else if (separate === 0) entries.unshift(all);
     else entries.push(all);
   }
@@ -413,6 +416,7 @@ function render() {
     ...links.map(({ id, name }) => [id, name]),
     ...(links.length ? [[combinedView, 'All workspaces']] : []),
   ], workspaceView);
+  selector.value = workspaceView;
   get('workspace-control').hidden = !links.length;
   const combined = workspaceView === combinedView;
   const local = workspaceView === localView;
@@ -1344,7 +1348,9 @@ async function openFederation() {
     if (panel !== view || !get('drawer').open) return;
     results.replaceChildren();
     if (!peers.length) {
-      results.append(node('p', 'No instances configured. Set POSTBOX_PEERS_FILE on the server to a JSON file listing peers for read-only brand summaries.', 'empty'));
+      results.append(node('p', 'No additional summary feeds.', 'subtle'));
+    } else {
+      results.append(node('h3', 'Read-only summary feeds'));
     }
     for (const peer of peers) {
       const card = node('section', null, 'account-card');
@@ -1577,9 +1583,9 @@ get('new-idea').addEventListener('click', () => openNewIdea());
 get('refresh').addEventListener('click', async () => {
   if (writing || reading || !canDiscardForm()) return;
   if (hasEdits() || workspaceView !== localView) get('drawer').close();
+  notice('');
   try {
     await refresh();
-    notice('');
   } catch (error) {
     notice(error.message || 'Could not refresh.', true);
   }
