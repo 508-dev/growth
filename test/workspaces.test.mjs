@@ -206,7 +206,7 @@ test('scopes read-only snapshots and rejects delegated writes, administration an
   const { code } = await invite([]);
   const { link } = await connect(code);
   const snapshot = await remote(hub, link)('state');
-  assert.deepEqual(snapshot.user, { role: 'delegate', name: grantName + ' via ' + hub.instanceId, permissions: [] });
+  assert.deepEqual(snapshot.user, { role: 'delegate', name: grantName, permissions: [] });
   assert.deepEqual(snapshot.brands.map(brand => brand.id), ['studio']);
   assert.deepEqual(snapshot.ideas.map(item => item.id), [visible.ideaId]);
   assert.deepEqual(snapshot.drafts.map(row => row.id), [visible.id]);
@@ -348,7 +348,7 @@ test('delegates editorial transitions, manual and Buffer delivery with source-si
   ]);
   const sourceState = await source.api('state');
   for (const [row, name] of [[manual, 'approve'], [manual, 'schedule'], [manual, 'handoff'], [sent, 'resolve_absent']]) {
-    assert.match(sourceState.activity.find(entry => entry.draftId === row.id && entry.action === name)?.actor ?? '', /^Guest Editorial Desk via [a-f0-9-]{36}$/);
+    assert.equal(sourceState.activity.find(entry => entry.draftId === row.id && entry.action === name)?.actor, grantName);
   }
 });
 
@@ -391,5 +391,5 @@ test('requires separate publish permission and explicit confirmation for mocked 
   assert.equal(publishes.length, 1);
   assert.equal(publishes[0].draftId, native.id);
   const state = await source.api('state');
-  assert.match(state.activity.find(entry => entry.action === 'publish_resolve_found')?.actor ?? '', /^Guest Editorial Desk via [a-f0-9-]{36}$/);
+  assert.equal(state.activity.find(entry => entry.action === 'publish_resolve_found')?.actor, grantName);
 });
