@@ -51,7 +51,7 @@ function group(parent, title) {
   return section;
 }
 
-export function mountWorkspaceSettings({ container, brands, api, onChange }) {
+export function mountWorkspaceSettings({ container, brands, api, onChange, onGuardChange = () => {} }) {
   const panel = element('section', null, 'workspace-settings');
   panel.id = 'workspace-settings';
   const status = element('p', null, 'workspace-feedback');
@@ -99,6 +99,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
   async function run(task) {
     if (pending) return;
     pending = true;
+    onGuardChange();
     controls.disabled = true;
     retry.disabled = true;
     feedback('Working…');
@@ -110,6 +111,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
       pending = false;
       controls.disabled = false;
       retry.disabled = false;
+      onGuardChange();
     }
   }
 
@@ -124,6 +126,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
       });
       if (changed) dirtyForms.add(node);
       else dirtyForms.delete(node);
+      onGuardChange();
     });
     forms.append(node);
     return node;
@@ -172,6 +175,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
     codeBox.hidden = true;
     code.textContent = '';
     copyStatus.textContent = '';
+    onGuardChange();
   }
   const copy = button('Copy code', async () => {
     const current = displayedInvite;
@@ -204,11 +208,13 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
       code.textContent = result.code;
       expiry.textContent = 'Expires ' + new Date(result.expiresAt).toLocaleString();
       codeBox.hidden = false;
+      onGuardChange();
       codeTimer = setTimeout(hideCode, expiresIn);
       if (drawer) codeObserver.observe(drawer, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
     }
     invite.reset();
     dirtyForms.delete(invite);
+    onGuardChange();
     if (displayedInvite) reveal(code, true);
     await updateAfterMutation('Invitation created.');
   }).disabled = !brands.length;
@@ -254,6 +260,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
     connect.reset();
     updateOriginHint();
     dirtyForms.delete(connect);
+    onGuardChange();
     await updateAfterMutation('Workspace connected.', true);
   });
 
@@ -348,7 +355,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
 
   load();
   return {
-    isDirty: () => dirtyForms.size > 0,
+    isDirty: () => dirtyForms.size > 0 || !codeBox.hidden,
     isPending: () => pending,
   };
 }
