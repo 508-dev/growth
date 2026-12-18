@@ -42,9 +42,7 @@ test('normalizes strict HTTPS DNS origins', () => {
 });
 
 test('pins public DNS while preserving TLS and returns JSON for application errors', async t => {
-  const lookup = t.mock.method(dns, 'lookup', async () => [
-    { address: '2606:4700::1111', family: 6 }, publicAnswer,
-  ]);
+  const lookup = t.mock.method(dns, 'lookup', async () => [publicAnswer]);
   const { mock, request } = mockRequest(t, { status: 403 });
   assert.deepEqual(await workspaceRequest({ origin, path, body: { idea: 'sample' }, token: 'sample-token' }),
     { status: 403, body: { ok: true } });
@@ -61,15 +59,29 @@ test('pins public DNS while preserving TLS and returns JSON for application erro
   assert.equal(options.headers['Content-Type'], 'application/json');
   assert.equal(options.headers['Content-Length'], 17);
   assert.equal(request.end.mock.calls[0].arguments[0].toString(), '{"idea":"sample"}');
-  options.lookup(url.hostname, { all: true }, (error, addresses) => {
-    assert.ifError(error);
-    assert.deepEqual(addresses, [{ address: '2606:4700::1111', family: 6 }]);
-  });
   options.lookup(url.hostname, {}, (error, address, family) => {
     assert.ifError(error);
-    assert.equal(address, '2606:4700::1111');
-    assert.equal(family, 6);
+    assert.equal(address, publicAnswer.address);
+    assert.equal(family, publicAnswer.family);
   });
+});
+
+test('supplies both address families to Node when IPv6 is listed first', async t => {
+  const answers = [{ address: '2606:4700::1111', family: 6 }, publicAnswer];
+  const lookup = t.mock.method(dns, 'lookup', async () => answers);
+  const { mock } = mockRequest(t);
+
+  assert.deepEqual(await workspaceRequest({ origin, path }), { status: 200, body: { ok: true } });
+  assert.equal(mock.mock.callCount(), 1);
+  const [url, options] = mock.mock.calls[0].arguments;
+  const pinned = await new Promise((resolve, reject) => {
+    options.lookup(url.hostname, { all: true }, (error, addresses) => {
+      if (error) reject(error);
+      else resolve(addresses);
+    });
+  });
+  assert.deepEqual(pinned, answers);
+  assert.equal(lookup.mock.callCount(), 1);
 });
 
 test('rejects mixed DNS answers before making a request', async t => {

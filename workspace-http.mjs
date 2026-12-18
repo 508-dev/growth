@@ -91,10 +91,10 @@ export async function workspaceRequest({ origin, path, body, token } = {}) {
           rejectUnauthorized: true,
           servername: url.hostname,
           signal: controller.signal,
-          // Keep the hostname for TLS and use only the address already checked above.
+          // Keep the hostname for TLS and give Node only the addresses validated above.
           lookup(hostname, options, callback) {
             if (hostname !== url.hostname) return callback(failure());
-            if (options.all) return callback(null, [{ address, family }]);
+            if (options.all) return callback(null, addresses);
             callback(null, address, family);
           },
         }, async response => {
