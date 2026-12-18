@@ -859,7 +859,7 @@ test('pair workspaces, schedule across a shared brand slug, revoke and unlink', 
   assert.equal(await page.locator('#queue .card').count(), 4);
   const title = 'Sunset crossings resume';
   await page.click('#new-idea');
-  assert.ok((await page.innerText('#drawer-workspace')).includes(origin));
+  assert.equal(await page.innerText('#drawer-workspace'), 'Harbour Studio · ' + origin);
   await page.fill('#idea-title', title);
   await page.click('#drawer-form button.primary');
   await page.selectOption('#draft-channel', 'linkedin');
