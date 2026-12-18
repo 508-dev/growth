@@ -14,7 +14,7 @@
   min-width: 0;
 }
 
-.workspace-pairing, .workspace-records {
+.workspace-pairing, .workspace-record-lists {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
   align-items: start;
@@ -128,3 +128,12 @@
 @media (max-width: 600px) {
   .workspace-field :is(input, select) { font-size: 16px; }
 }
+
+.workspace-records { display: grid; gap: .45rem; }
+
+.workspace-records > h3 {
+  margin: 0;
+  font: 1.2rem Georgia, serif;
+}
+
+.workspace-code-box [role="status"]:empty { display: none; }

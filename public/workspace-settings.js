@@ -61,24 +61,39 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
   controls.disabled = true;
   const forms = element('div', null, 'workspace-pairing');
   const records = element('div', null, 'workspace-records');
+  const recordsHeading = element('h3', 'Workspace access');
+  recordsHeading.tabIndex = -1;
+  const jump = button('Manage grants and connections', () => reveal(recordsHeading, true));
+  jump.hidden = true;
   const retry = button('Retry loading', load);
   retry.hidden = true;
   controls.append(forms, records);
   panel.append(
     element('h2', 'Delegated workspaces'),
     element('p', 'Share selected brands with a Postbox instance you trust. Every grant includes read access. Delivery and public publishing can send content outside Postbox.', 'subtle'),
-    status, retry, controls,
+    status, retry, jump, controls,
   );
   container.append(panel);
 
+  const drawer = panel.closest('dialog');
   let pending = false;
   let confirmation = null;
   const dirtyForms = new Set();
 
-  function feedback(message, error = false) {
-    status.textContent = message;
+  function reveal(node, focus = false) {
+    if (!panel.isConnected || (drawer && !drawer.open)) return;
+    if (focus) node.focus({ preventScroll: true });
+    node.scrollIntoView({ block: 'nearest' });
+  }
+
+  function feedback(message, error = false, show = error) {
+    const secrets = [code.textContent, codeInput.value.trim()].filter(Boolean);
+    status.textContent = error
+      ? secrets.reduce((text, secret) => text.replaceAll(secret, '[redacted]'), message)
+      : message;
     status.classList.toggle('error', error);
     status.hidden = !message;
+    if (show) reveal(status);
   }
 
   async function run(task) {
@@ -127,7 +142,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
   }
 
   const invite = form('workspace-invite-form', 'Invite a workspace', 'Create a one-time code for the receiving instance. Share it privately within 15 minutes.');
-  field(invite, 'Recipient name for the audit log', 'name');
+  field(invite, 'Recipient name for the audit log', 'name').maxLength = 80;
   const brandChoices = group(invite, 'Brands');
   for (const brand of brands) choice(brandChoices, 'brandIds', brand.id, brand.name);
   if (!brands.length) brandChoices.append(element('p', 'Add a brand before creating an invitation.', 'subtle'));
@@ -141,12 +156,39 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
   codeBox.setAttribute('aria-live', 'polite');
   const code = element('code');
   code.dataset.workspaceCode = '';
+  code.tabIndex = -1;
   const expiry = element('p', null, 'subtle');
+  const copyStatus = element('p', null, 'subtle');
+  copyStatus.setAttribute('role', 'status');
+  const codeObserver = new MutationObserver(() => {
+    if (!panel.isConnected || (drawer && !drawer.open)) hideCode();
+  });
+  let codeTimer;
+  let displayedInvite;
   function hideCode() {
+    clearTimeout(codeTimer);
+    codeObserver.disconnect();
+    displayedInvite = undefined;
     codeBox.hidden = true;
     code.textContent = '';
+    copyStatus.textContent = '';
   }
-  codeBox.append(element('strong', 'One-time invitation code'), code, expiry, button('Hide code', hideCode));
+  const copy = button('Copy code', async () => {
+    const current = displayedInvite;
+    if (!current || Date.now() >= Date.parse(current.expiresAt)) {
+      hideCode();
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      if (current === displayedInvite) copyStatus.textContent = 'Code copied.';
+    } catch {
+      if (current === displayedInvite) copyStatus.textContent = 'Could not copy. Select the code and copy it manually.';
+    }
+  });
+  const codeActions = element('div', null, 'actions');
+  codeActions.append(copy, button('Hide code', hideCode));
+  codeBox.append(element('strong', 'One-time invitation code'), code, expiry, codeActions, copyStatus);
   submit(invite, 'Create invitation', async (values) => {
     const brandIds = values.getAll('brandIds');
     const name = values.get('name').trim();
@@ -155,21 +197,44 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
       return;
     }
     const result = await api('/workspaces/invite', { name, brandIds, permissions: values.getAll('permissions') });
-    code.textContent = result.code;
-    expiry.textContent = 'Expires ' + new Date(result.expiresAt).toLocaleString();
-    codeBox.hidden = false;
+    hideCode();
+    const expiresIn = Math.min(15 * 60_000, Date.parse(result.expiresAt) - Date.now());
+    if (expiresIn > 0 && panel.isConnected && (!drawer || drawer.open)) {
+      displayedInvite = { name, expiresAt: result.expiresAt };
+      code.textContent = result.code;
+      expiry.textContent = 'Expires ' + new Date(result.expiresAt).toLocaleString();
+      codeBox.hidden = false;
+      codeTimer = setTimeout(hideCode, expiresIn);
+      if (drawer) codeObserver.observe(drawer, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+    }
     invite.reset();
     dirtyForms.delete(invite);
+    if (displayedInvite) reveal(code, true);
     await updateAfterMutation('Invitation created.');
   }).disabled = !brands.length;
   invite.append(codeBox);
 
   const connect = form('workspace-connect-form', 'Connect a workspace', 'Use a code from the granting server. An optional agent can be assigned during pairing if the invitation allows agent access.');
-  field(connect, 'Workspace name', 'name');
+  field(connect, 'Workspace name', 'name').maxLength = 80;
   const originField = field(connect, 'Granting server HTTPS origin', 'origin', 'url');
   originField.placeholder = 'https://studio.example';
+  const originHint = element('p', null, 'subtle');
+  originHint.id = 'workspace-origin-hint';
+  originField.setAttribute('aria-describedby', originHint.id);
+  originField.closest('label').after(originHint);
+  function updateOriginHint() {
+    const origin = originField.value.trim();
+    const url = URL.canParse(origin) ? new URL(origin) : null;
+    originHint.textContent = url?.protocol === 'https:'
+      ? 'Connecting sends the invitation code to ' + url.origin + '. Verify that you trust this domain.'
+      : 'Connecting sends the invitation code to the HTTPS domain you enter. Verify that you trust it.';
+  }
+  originField.addEventListener('input', updateOriginHint);
+  updateOriginHint();
   const codeInput = field(connect, 'Invitation code', 'code', 'password');
   codeInput.autocomplete = 'off';
+  codeInput.maxLength = 43;
+  codeInput.minLength = 43;
   const agent = field(connect, 'Assigned agent (optional)', 'agentName', 'select');
   submit(connect, 'Connect workspace', async (values) => {
     const origin = values.get('origin').trim();
@@ -187,6 +252,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
     }
     await api('/workspaces/connect', { name, origin: url.origin, code: invitationCode, ...(agentName && { agentName }) });
     connect.reset();
+    updateOriginHint();
     dirtyForms.delete(connect);
     await updateAfterMutation('Workspace connected.', true);
   });
@@ -225,6 +291,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
       prompt.remove();
       confirmation = null;
       if (revoke) {
+        if (displayedInvite?.name === item.name && displayedInvite.expiresAt === item.expiresAt) hideCode();
         await updateAfterMutation('Grant revoked.');
       } else {
         await updateAfterMutation('Workspace unlinked.', true);
@@ -249,7 +316,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
     if (linkChanged) refreshes.push(Promise.resolve().then(onChange));
     const results = await Promise.allSettled(refreshes);
     const failed = results.find((result) => result.status === 'rejected');
-    feedback(failed ? message + ' Refresh failed. ' + (failed.reason?.message || '') : message, Boolean(failed));
+    feedback(failed ? message + ' Refresh failed. ' + (failed.reason?.message || '') : message, Boolean(failed), Boolean(failed) || linkChanged);
     if (failed) retry.hidden = false;
   }
 
@@ -257,8 +324,12 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
     const { grants, links, agents } = await api('/workspaces');
     const selectedAgent = agent.value;
     agent.replaceChildren(new Option('No agent', ''), ...agents.map((name) => new Option(name, name)));
-    agent.value = agents.includes(selectedAgent) ? selectedAgent : '';
-    records.replaceChildren(recordList('Outgoing grants', grants, 'revoke'), recordList('Connected workspaces', links, 'unlink'));
+    if (selectedAgent && !agents.includes(selectedAgent)) agent.add(new Option(selectedAgent + ' (unavailable)', selectedAgent));
+    agent.value = selectedAgent;
+    const lists = element('div', null, 'workspace-record-lists');
+    lists.append(recordList('Outgoing grants', grants, 'revoke'), recordList('Connected workspaces', links, 'unlink'));
+    records.replaceChildren(recordsHeading, lists);
+    jump.hidden = !grants.length && !links.length;
     confirmation = null;
     retry.hidden = true;
   }
@@ -277,7 +348,7 @@ export function mountWorkspaceSettings({ container, brands, api, onChange }) {
 
   load();
   return {
-    isDirty: () => dirtyForms.size > 0 || !codeBox.hidden,
+    isDirty: () => dirtyForms.size > 0,
     isPending: () => pending,
   };
 }
