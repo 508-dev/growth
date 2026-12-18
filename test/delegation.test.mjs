@@ -66,7 +66,7 @@ test('inbound workspace credentials enforce source permissions and brand scope',
   assert.deepEqual((await api('state')).workspaces, []);
   const state = await api('state', { token: writer });
   assert.equal(state.user.role, 'delegate');
-  assert.match(state.user.name, /^Writing desk(?:$| )/);
+  assert.equal(state.user.name, 'Writing desk');
   assert.deepEqual(new Set(state.user.permissions), new Set(['draft', 'agent']));
   assert.deepEqual(state.brands.map(brand => brand.id), ['tide']);
   for (const field of ['accounts', 'settingsEnabled', 'inference', 'workspaces']) {
@@ -111,9 +111,7 @@ test('inbound workspace credentials enforce source permissions and brand scope',
   const delivered = await act(scheduled, 'handoff', delivery);
   assert.equal(delivered.draft.status, 'handed_off');
   const after = await api('state', { token: writer });
-  const { user: reviewIdentity } = await api('state', { token: reviewer });
-  assert.match(reviewIdentity.name, /^Review desk(?:$| )/);
-  assert.equal(after.activity.find(entry => entry.action === 'approve').actor, reviewIdentity.name);
+  assert.equal(after.activity.find(entry => entry.action === 'approve').actor, 'Review desk');
 
   // Seed indeterminate outcomes without calling any delivery provider.
   const db = new DatabaseSync(dbPath);
