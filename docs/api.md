@@ -1,12 +1,12 @@
 # Postbox API v1
 
-Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum except for assistant generation). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. The operator assigns brand IDs.
+Use `Authorization: Bearer <access-key>` over HTTPS or loopback. Send JSON objects with `Content-Type: application/json` (64 KiB maximum except for assistant generation). Times use ISO UTC with seconds and optional three millisecond digits, ending in `Z`. Entity IDs are opaque strings. Postbox can generate brand IDs. Use the returned ID for subsequent requests.
 
 ## First run and administration
 
 - `GET /api/v1/health` checks database availability and returns `{ok:true}` even before ownership is claimed. `GET /api/v1/setup/status` returns `{required:boolean}`. Both endpoints are public.
-- When required, `POST /api/v1/setup` takes `{code,id,name,timezone}` with the local setup code and first brand details. It returns the owner `token` once. Save it privately. All other API resources need an authenticated user.
-- Owner-only `POST /api/v1/brands` takes `{id,name,timezone,overview}` and returns `{brand}`. Add `edit:true` to update an existing ID. An ID cannot be renamed.
+- When required, `POST /api/v1/setup` takes `{code}` to claim the installation without creating a brand. Existing clients may still include all three first-brand fields `id`, `name` and `timezone` together. It returns the owner `token` once. Save it privately. All other API resources need an authenticated user.
+- Owner-only `POST /api/v1/brands` takes `{name,timezone}` and returns `{brand}`. Both `overview` and a custom `id` are optional on creation. Postbox generates an available ID when omitted. Send the original `id` and `edit:true` to update a brand. The ID stays fixed even if the name changes.
 - Owner-only `POST /api/v1/accounts/{id}/token` takes `{token}` and returns `{ok:true}`. Send a string to replace a token or `null` to clear it. Environment-managed accounts reject changes. Owner state includes `settingsEnabled` and the per-account `tokenSource` (`env`, `file` or `null`).
 - Owner-only `GET /api/v1/federation` returns `{peers}`. Each entry has a configured `name` and either a remote instance summary or an `error`. The server reads destinations from its own settings. No remote actions or credentials are exposed.
 

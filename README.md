@@ -15,7 +15,11 @@ docker compose up --build --wait
 docker compose exec app node cli.mjs setup-code
 ```
 
-Open [Postbox](http://127.0.0.1:3080) on the Docker host. Paste the code into [first-run setup](docs/images/setup.png), confirm the brand ID and timezone, and save the owner token in your password manager. The setup code expires in 15 minutes. Run the command again if it expires or five attempts fail. No social account is required.
+Open [Postbox](http://127.0.0.1:3080) on the Docker host. No social account is required.
+
+1. [Claim Postbox](docs/images/setup.png) with your setup code. Run the command again if the code expires after 15 minutes or five attempts fail.
+2. [Save the owner token](docs/images/setup-token.png) in your password manager. You’ll need it to sign in again.
+3. [Add your first brand](docs/images/setup-brand.png) with a name and timezone, or choose **Skip for now**. You can [start with an empty planner](docs/images/setup-empty.png) and connect another workspace instead. Postbox generates the brand ID for you.
 
 Compose creates a private PostgreSQL 17 database and generates its passwords. Only the app port is published, on loopback. Keep the database, connection and configuration volumes together. **Do not run `docker compose down -v` on a real installation.** This deletes the volumes.
 
@@ -70,7 +74,7 @@ Each user gets a separate `<user>.key` file. Transfer it privately and remove th
 | agent | Assigned brands, read state and create ideas and new drafts |
 | reader | Only summary counts for assigned brands |
 
-Settings changes apply immediately. Stop the process before editing configuration files directly. In `$POSTBOX_DATA/config.json`, add a brand to `brands` with a unique permanent ID, display name and IANA timezone, for example `{"id":"fern","name":"Fern & Fold","timezone":"Europe/London"}`. Use comma-separated IDs like `tide,fern` with `add`, or edit an existing user's `brandIds`. Keep the single owner. Remove a collaborator's user entry to revoke their key. Restart for changes to take effect. Never reuse a brand ID for a different business.
+Settings changes apply immediately. To find a permanent brand ID for integrations or collaborators, open **Settings → Edit brand → [Advanced](docs/images/brand-advanced.png)**. Stop the process before editing configuration files directly. In `$POSTBOX_DATA/config.json`, add a brand to `brands` with a unique permanent ID, display name and IANA timezone, for example `{"id":"fern","name":"Fern & Fold","timezone":"Europe/London"}`. Use comma-separated IDs like `tide,fern` with `add`, or edit an existing user's `brandIds`. Keep the single owner. Remove a collaborator's user entry to revoke their key. Restart for changes to take effect. Never reuse a brand ID for a different business.
 
 - Run one process per data directory on a local filesystem. Back up the whole directory while stopped, including SQLite side files. Protect backups like the original. Keep the database and its config together.
 - For an independent business use a fresh directory, separate OS access, keys, provider settings and `PORT`. For counts alone, use a distinct summary reader per instance. For remote drafting or review, grant access to specific brands from Settings. [API v1](docs/api.md) describes the read model.

@@ -179,7 +179,26 @@ button.public-action { background: var(--wash); color: #852b19; border-color: #c
 .account-card code { overflow-wrap: anywhere; }
 .catalog-back { justify-self: start; }
 
-.setup { max-width: 42rem; }
+.setup { max-width: 42rem; margin-block: 3vh; }
+.setup h1 { font-size: clamp(2.4rem, 6vw, 3.6rem); }
+#empty-planner {
+  display: grid; justify-items: center; gap: .85rem; text-align: center;
+  background: var(--surface); border: 1px dashed var(--line);
+  border-radius: 12px; padding: clamp(2rem, 8vw, 6rem) 1rem;
+}
+#empty-planner p { max-width: 23rem; font-size: 1rem; }
+#empty-planner .actions { justify-content: center; margin-top: .6rem; }
+#drawer:not(.first-brand) #first-brand-step { display: none; }
+#drawer.first-brand {
+  inset: 0; margin: auto; width: min(90%, 38rem); height: fit-content;
+  max-height: 92dvh; border: 1px solid var(--line); border-radius: 12px;
+  padding: clamp(1.2rem, 5vw, 3rem);
+}
+#drawer.first-brand::backdrop { background: var(--paper); }
+.first-brand .drawer-heading { padding: .4rem 0 0; border: 0; }
+.first-brand h2 { font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -.045em; }
+.first-brand #drawer-object { color: var(--muted); margin: .75rem 0 1.5rem; }
+.first-brand .actions { margin-top: .6rem; }
 .setup-instructions { display: grid; gap: .5rem; margin-top: .75rem; }
 .setup-command-row {
   display: flex; flex-wrap: wrap; align-items: end; gap: .4rem .65rem;

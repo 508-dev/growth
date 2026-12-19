@@ -11,7 +11,7 @@ docker compose up --build --wait
 docker compose exec app node cli.mjs setup-code
 ```
 
-Open [the setup page](http://127.0.0.1:3080). A fresh installation waits for the code even when its health check passes. The local command issues a new 15-minute code and invalidates the previous one. Five incorrect attempts require another code. Save the owner token when shown. Reloading signs you out.
+Open [the setup page](http://127.0.0.1:3080). A fresh installation waits for the code even when its health check passes. The local command issues a new 15-minute code and invalidates the previous one. Five incorrect attempts require another code. Save the owner token when shown. Reloading signs you out. The installation stays claimed even if you skip adding a brand or restart the server. You can add one later in **Settings**. If you need to run an older build that requires a local brand, add a brand before downgrading.
 
 The default browser address is local to the Docker host. For a remote machine, use an SSH tunnel or an access-controlled HTTPS proxy. Never expose the database or send keys over plain HTTP on the network. Use a modern Docker release and check the host firewall. Change `POSTBOX_PORT` to select a different host port. Keep the Compose project name stable so the same volumes are reused.
 

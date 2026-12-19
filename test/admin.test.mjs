@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAdmin, issueSetupCode } from '../admin.mjs';
-import { newInstance } from '../config.mjs';
+import { newInstance, provision, validate } from '../config.mjs';
 
 class HttpError extends Error {
   constructor(status, code, message) {
@@ -51,6 +51,47 @@ test('claims an instance once with a rotating, expiring setup code and persists 
   assert.equal(stored.includes(token), false);
   assert.deepEqual(JSON.parse(stored), config);
   assert.equal(config.brands[1].name, 'Small Studio');
+});
+
+test('claim without brands survives reload and keeps all non-owner roles scoped', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-claim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = newInstance([]);
+  const admin = createAdmin({ dir, config });
+  const code = issueSetupCode(dir, config.instanceId);
+  assert.throws(() => admin.setup({ code, name: 'Incomplete' }, HttpError), { status: 400 });
+  const { token } = admin.setup({ code }, HttpError);
+  const saved = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+  validate(saved);
+  assert.deepEqual(saved.brands, []);
+  assert.ok(saved.users[0].tokenHash === createHash('sha256').update(token).digest('hex'));
+  for (const role of ['editor', 'reader', 'agent']) {
+    assert.throws(() => provision(structuredClone(saved), 'guest', role, []), /Invalid brand scope/);
+  }
+  const reopened = createAdmin({ dir, config: saved });
+  assert.equal(reopened.claimed(), true);
+  assert.throws(() => reopened.setup({ code }, HttpError), { status: 409 });
+});
+
+test('generated brand IDs cover numeric and Unicode names, collisions and stable edits', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'postbox-brand-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = newInstance([]);
+  provision(config, 'owner', 'owner', []);
+  const admin = createAdmin({ dir, config });
+  const add = (name, more) => admin.saveBrand({ name, timezone: 'UTC', ...more }, HttpError).brand.id;
+  assert.equal(add('123'), 'brand-123');
+  assert.equal(add('海岸'), 'brand');
+  assert.equal(add('Café'), 'cafe');
+  assert.equal(add('Cafe'), 'cafe-2');
+  assert.equal(add('a'.repeat(60)), 'a'.repeat(40));
+  assert.equal(add('a'.repeat(60)), 'a'.repeat(38) + '-2');
+  assert.equal(add('Harbour', { id: 'pier' }), 'pier');
+  assert.equal(add('Port', { id: 'pier', edit: true }), 'pier');
+  assert.throws(() => add('Duplicate', { id: 'pier' }), { status: 409 });
+  assert.throws(() => add('Missing ID', { edit: true }), { status: 404 });
+  assert.throws(() => add('   '), { status: 400 });
+  validate(config);
 });
 
 test('provider tokens use separate private files and can be replaced or removed', t => {

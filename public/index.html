@@ -22,10 +22,10 @@
   </header>
   <main>
     <section id="setup" class="signin setup" aria-labelledby="setup-title" hidden>
-      <p class="eyebrow">First-run setup</p>
-      <h1 id="setup-title">Set up Postbox</h1>
+      <p class="eyebrow" id="setup-step">Step 1 of 3 · Ownership</p>
+      <h1 id="setup-title">Claim Postbox</h1>
       <div id="setup-instructions" class="setup-instructions">
-        <p class="subtle">Generate a setup code, then add your first brand.</p>
+        <p>Run the command for your host to generate a one-time code. It expires in 15 minutes.</p>
         <div class="setup-command-row">
           <div><p class="subtle">Docker Compose host</p><code id="setup-compose-command" class="setup-command">docker compose exec app node cli.mjs <span>setup-code</span></code></div>
           <button id="setup-copy-command" type="button" data-copy-command="setup-compose-command">Copy command</button>
@@ -38,22 +38,16 @@
       </div>
       <form id="setup-form">
         <label for="setup-code">Setup code</label>
-        <input id="setup-code" type="password" autocomplete="off" required>
-        <label for="setup-name">Brand name</label>
-        <input id="setup-name" required>
-        <label for="setup-id">Brand ID</label>
-        <input id="setup-id" pattern="[a-z](?:[a-z0-9]|-){0,39}" maxlength="40" required spellcheck="false">
-        <label for="setup-timezone">Brand timezone</label>
-        <input id="setup-timezone" placeholder="Europe/London" required spellcheck="false">
-        <button class="primary">Set up Postbox</button>
+        <input id="setup-code" type="password" autocomplete="one-time-code" required>
+        <button class="primary">Claim this instance</button>
       </form>
       <div id="setup-reveal" hidden>
-        <p class="notice">Save your owner token somewhere secure. Postbox shows it only once.</p>
+        <p>Use this token to sign in after you close or reload Postbox. Save it in your password manager now. You’ll only see it once.</p>
         <label for="setup-token">Owner token</label>
         <textarea id="setup-token" rows="2" readonly spellcheck="false"></textarea>
         <div class="actions"><button id="setup-copy" type="button">Copy token</button></div>
         <label class="check-row"><input id="setup-saved" type="checkbox"> I’ve saved my owner token.</label>
-        <button id="setup-finish" class="primary" type="button" disabled>Continue to Postbox</button>
+        <button id="setup-finish" class="primary" type="button" disabled>Continue</button>
       </div>
       <p id="setup-error" class="error" role="alert"></p>
     </section>
@@ -75,6 +69,15 @@
       <p id="workspace-view-status" class="subtle" role="status" hidden></p>
       <div id="overview-note" class="overview-note subtle" hidden><span id="overview-note-text"></span><button id="view-all-brands" type="button">View all</button></div>
       <p id="workspace-message" class="notice" role="status" hidden></p>
+      <section id="empty-planner" aria-labelledby="empty-title" hidden>
+        <img src="/postbox.svg" width="46" height="46" alt="">
+        <h2 id="empty-title">Your planner is ready</h2>
+        <p class="subtle">Add a brand to start drafting posts, or connect an existing Postbox workspace.</p>
+        <div class="actions">
+          <button class="primary" id="first-brand" type="button">Add a brand</button>
+          <button id="first-connection" type="button">Connect a workspace</button>
+        </div>
+      </section>
       <div id="reminders" class="reminders" aria-label="Draft reminders" role="group" hidden></div>
       <section class="agenda-section" aria-labelledby="agenda-title">
         <div class="section-heading"><h2 id="agenda-title">Calendar</h2><span class="subtle">Brand-local dates<span class="agenda-hint"> · Scroll for more</span></span></div>
@@ -87,6 +90,7 @@
     </div>
   </main>
   <dialog id="drawer" aria-labelledby="drawer-title">
+    <p class="eyebrow" id="first-brand-step">Step 3 of 3 · Optional</p>
     <div class="drawer-heading"><h2 id="drawer-title"></h2><button id="close-drawer" type="button" aria-label="Close panel">×</button></div>
     <p id="drawer-workspace" class="workspace-context subtle" hidden></p>
     <p id="drawer-error" class="error" role="alert"></p>
