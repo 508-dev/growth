@@ -53,6 +53,18 @@ export function issueSetupCode(dir, instanceId, clock = Date.now) {
   return code;
 }
 
+function nextBrandId(name, brands) {
+  const slug = name.normalize('NFKD').replace(/\p{Mark}/gu, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'brand';
+  const base = /^\d/.test(slug) ? 'brand-' + slug : slug;
+  const used = new Set(brands.map(brand => brand.id));
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? '' : '-' + i;
+    const id = base.slice(0, 40 - suffix.length).replace(/-+$/, '') + suffix;
+    if (!used.has(id)) return id;
+  }
+}
+
 export function createAdmin({ dir, config, clock = Date.now }) {
   const configPath = join(dir, 'config.json');
   const setupPath = join(dir, 'setup-code.json');
@@ -80,7 +92,9 @@ export function createAdmin({ dir, config, clock = Date.now }) {
       writePrivate(attemptsPath, JSON.stringify({ hash: saved.hash, attempts: attempts + 1 }));
       throw invalidCode();
     }
-    const next = { ...config, brands: [{ id, name, timezone }], users: [] };
+    // Older clients can still submit a complete first brand with the claim.
+    const ownerOnly = id === undefined && name === undefined && timezone === undefined;
+    const next = { ...config, brands: ownerOnly ? [] : [{ id, name, timezone }], users: [] };
     let token;
     try {
       token = provision(next, 'owner', 'owner', []);
@@ -96,6 +110,9 @@ export function createAdmin({ dir, config, clock = Date.now }) {
   }
 
   function saveBrand({ id, name, timezone, overview, edit }, HttpError) {
+    if (id === undefined && edit !== true && typeof name === 'string' && name.length <= 80) {
+      id = nextBrandId(name, config.brands);
+    }
     const existing = config.brands.find(brand => brand.id === id);
     if (edit === true && !existing) throw new HttpError(404, 'not_found', 'Brand not found.');
     if (edit !== true && existing) throw new HttpError(409, 'brand_exists', 'This brand ID already exists.');

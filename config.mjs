@@ -26,7 +26,7 @@ export function validate(config) {
   };
   const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(value);
   check(isInstanceId(config?.instanceId), 'Missing instance ID');
-  check(Array.isArray(config.brands) && config.brands.length, 'Add at least one brand');
+  check(Array.isArray(config.brands), 'Invalid brands list');
   const ids = new Set();
   const channels = new Set();
   for (const brand of config.brands) {

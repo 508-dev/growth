@@ -454,6 +454,13 @@ function render() {
   };
   const { name, role } = state.user;
   get('identity').textContent = name.trim().toLowerCase() === role ? name : name + ' · ' + role;
+  const empty = owner && state.settingsEnabled && !state.brands.length;
+  get('empty-planner').hidden = !empty;
+  get('brand-filter').parentElement.hidden = empty;
+  get('week-range').hidden = empty;
+  get('new-idea').hidden = empty;
+  document.querySelector('.agenda-section').hidden = empty;
+  document.querySelector('.desk').hidden = empty;
   get('new-idea').disabled = combined || !canCreate || !state.brands.length;
   get('manage-channels').hidden = !owner;
   get('settings').hidden = !owner;
@@ -1308,7 +1315,7 @@ function openSettings(message = '') {
   }
   for (const brand of state.brands) {
     const row = node('article', null, 'account-card');
-    row.append(brandIdentity(brand), node('p', brand.id + ' · ' + brand.timezone, 'subtle'),
+    row.append(brandIdentity(brand), node('p', brand.timezone, 'subtle'),
       node('p', brand.overview === false ? 'Separate from Overview' : 'Included in Overview', 'subtle'));
     if (state.settingsEnabled) {
       const actions = node('div', null, 'actions');
@@ -1329,30 +1336,58 @@ function openSettings(message = '') {
   } });
 }
 
-function openBrandForm(brand) {
-  if (!showPanel('settings', null, brand ? 'Edit brand' : 'Add brand')) return;
-  get('drawer-object').append(button('← Settings', () => openSettings(), 'catalog-back'));
-  const { form, finish } = makeForm('Save brand', () => {
-    const payload = { id: id.value, name: name.value.trim(), timezone: timezone.value.trim(), overview: overview.checked };
+function openBrandForm(brand, onboarding = false) {
+  if (!showPanel('settings', null, onboarding ? 'Add your first brand' : brand ? 'Edit brand' : 'Add brand')) return;
+  if (onboarding) {
+    get('drawer').classList.add('first-brand');
+    get('drawer-object').append(node('p', 'A brand groups your posts and channels. You can also add one later in Settings.'));
+  } else {
+    get('drawer-object').append(button('← Settings', () => openSettings(), 'catalog-back'));
+  }
+  const { form, finish } = makeForm(onboarding ? 'Add brand' : 'Save brand', () => {
+    const payload = { name: name.value.trim(), timezone: timezone.value.trim() };
+    if (id?.value) payload.id = id.value;
+    if (overview) payload.overview = overview.checked;
     if (brand) payload.edit = true;
-    write('/brands', payload, ({ brand: saved }) => openSettings(saved.name + ' saved.'));
+    write('/brands', payload, ({ brand: saved }) => {
+      if (!onboarding) return openSettings(saved.name + ' saved.');
+      get('drawer').close();
+      notice(saved.name + ' added. Start with a new idea or set up your channels.');
+      get('new-idea').focus();
+    });
   });
   const name = textField(form, 'settings-brand-name', 'Brand name', 80, { value: brand?.name || '' });
-  const id = textField(form, 'settings-brand-id', 'Brand ID', 40, { value: brand?.id || '' });
-  id.pattern = '[a-z](?:[a-z0-9]|-){0,39}';
-  id.spellcheck = false;
-  id.readOnly = !!brand;
-  if (!brand) suggestBrandId(name, id);
   const timezone = textField(form, 'settings-brand-timezone', 'Brand timezone', 80, { value: brand?.timezone || browserTimezone() });
   timezone.spellcheck = false;
-  const label = node('label', null, 'check-row');
-  const overview = node('input');
-  overview.id = 'settings-brand-overview';
-  overview.type = 'checkbox';
-  overview.checked = brand?.overview !== false;
-  label.append(overview, node('span', 'Include in Overview'));
-  form.append(label);
+  let id, overview;
+  if (!onboarding) {
+    const label = node('label', null, 'check-row');
+    overview = node('input');
+    overview.id = 'settings-brand-overview';
+    overview.type = 'checkbox';
+    overview.checked = brand?.overview !== false;
+    label.append(overview, node('span', 'Include in Overview'));
+    const advanced = node('details', null, 'account-advanced');
+    advanced.append(node('summary', 'Advanced'));
+    id = textField(advanced, 'settings-brand-id', 'Brand ID', 40, { required: false, value: brand?.id || '' });
+    id.pattern = '[a-z](?:[a-z0-9]|-){0,39}';
+    id.spellcheck = false;
+    id.readOnly = !!brand;
+    id.addEventListener('invalid', () => { advanced.open = true; });
+    advanced.append(node('p', brand ? 'Permanent ID for the API and integrations.'
+      : 'Leave blank to generate a permanent ID. Custom IDs start with a lowercase letter and use lowercase letters, numbers and hyphens.'));
+    form.append(label, advanced);
+  }
   finish();
+  if (onboarding) {
+    const skip = button('Skip for now', () => {
+      if (!writing && canDiscardForm()) get('drawer').close();
+    });
+    skip.id = 'setup-skip';
+    const actions = node('div', null, 'actions');
+    actions.append(form.querySelector('button.primary'), skip);
+    form.append(actions);
+  }
   name.focus();
 }
 
@@ -1439,7 +1474,7 @@ function openProviderToken(account, clearing = false) {
   }
 }
 
-async function signIn(value) {
+async function signIn(value, onboarding = false) {
   if (reading) return;
   token = value;
   get('signin-error').textContent = '';
@@ -1448,7 +1483,11 @@ async function signIn(value) {
     get('signin').hidden = true;
     get('workspace').hidden = false;
     get('account').hidden = false;
-    get('brand-filter').focus();
+    if (get('empty-planner').hidden) get('brand-filter').focus();
+    else {
+      get('first-brand').focus();
+      if (onboarding) openBrandForm(undefined, true);
+    }
   } catch (error) {
     token = '';
     get('signin-error').textContent = error.message || 'Could not sign in.';
@@ -1466,8 +1505,6 @@ get('signin-form').addEventListener('submit', (event) => {
 
 const setupForm = get('setup-form');
 const setupError = get('setup-error');
-suggestBrandId(get('setup-name'), get('setup-id'));
-get('setup-timezone').value = browserTimezone();
 
 async function checkSetup() {
   try {
@@ -1487,32 +1524,36 @@ setupForm.addEventListener('submit', async (event) => {
   const submit = setupForm.querySelector('button');
   if (submit.disabled) return;
   const code = get('setup-code');
-  const payload = {
-    code: code.value.trim(),
-    id: get('setup-id').value,
-    name: get('setup-name').value.trim(),
-    timezone: get('setup-timezone').value.trim(),
-  };
+  const payload = { code: code.value.trim() };
   code.value = '';
   submit.disabled = true;
+  window.addEventListener('beforeunload', warnDuringClaim);
   setupError.textContent = '';
   try {
     const result = await api('/setup', payload);
     if (typeof result.token !== 'string' || !result.token) throw new Error('Postbox did not return an owner token.');
     setupForm.reset();
     setupForm.hidden = true;
+    get('setup-step').textContent = 'Step 2 of 3 · Sign-in';
+    get('setup-title').textContent = 'Save your token';
     get('setup-instructions').hidden = true;
     get('setup-command-status').textContent = '';
     get('setup-token').value = result.token;
     get('setup-reveal').hidden = false;
     get('setup-token').focus();
   } catch (error) {
+    window.removeEventListener('beforeunload', warnDuringClaim);
     setupError.textContent = error.message || 'Could not set up Postbox.';
     code.focus();
   } finally {
     submit.disabled = false;
   }
 });
+
+function warnDuringClaim(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
 
 for (const control of document.querySelectorAll('[data-copy-command]')) {
   control.addEventListener('click', async () => {
@@ -1549,6 +1590,7 @@ get('setup-saved').addEventListener('change', () => {
 
 get('setup-finish').addEventListener('click', () => {
   if (!get('setup-saved').checked) return;
+  window.removeEventListener('beforeunload', warnDuringClaim);
   const input = get('setup-token');
   const ownerToken = input.value;
   input.value = '';
@@ -1559,7 +1601,7 @@ get('setup-finish').addEventListener('click', () => {
   get('setup-reveal').hidden = true;
   get('setup').hidden = true;
   get('signin').hidden = false;
-  signIn(ownerToken);
+  signIn(ownerToken, true);
 });
 
 checkSetup();
@@ -1597,6 +1639,8 @@ get('sign-out').addEventListener('click', () => {
 });
 
 get('settings').addEventListener('click', () => openSettings());
+get('first-brand').addEventListener('click', () => openBrandForm());
+get('first-connection').addEventListener('click', openFederation);
 get('manage-channels').addEventListener('click', () => manageChannels());
 get('brand-filter').addEventListener('change', render);
 get('workspace-filter').addEventListener('change', ({ currentTarget }) => {
@@ -1631,6 +1675,7 @@ get('drawer').addEventListener('cancel', (event) => {
 });
 get('drawer').addEventListener('close', () => {
   if (get('drawer').open) return;
+  get('drawer').classList.remove('first-brand');
   clearFormGuard();
   panel = undefined;
   // Drop file inputs, image previews and credential fields as soon as the panel closes.

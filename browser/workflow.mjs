@@ -8,24 +8,24 @@ import { chromium } from 'playwright-core';
 import { demoBrands, newInstance, provision } from '../config.mjs';
 import { seedDemo } from '../demo.mjs';
 import { createApp } from '../server.mjs';
-import { createAdmin } from '../admin.mjs';
+import { createAdmin, issueSetupCode } from '../admin.mjs';
 import { discoverNative, publishNative } from '../native.mjs';
 
 let fixtureNumber = 0;
 
-async function desk(t, { workspaceRequest, sendBuffer, discover, publish, inferenceFetch = () => assert.fail("Unexpected inference call"), separate = false, timers = false, brands = demoBrands } = {}) {
+async function desk(t, { unclaimed = false, workspaceRequest, sendBuffer, discover, publish, inferenceFetch = () => assert.fail("Unexpected inference call"), separate = false, timers = false, brands = demoBrands } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
-  const config = newInstance(structuredClone(brands));
+  const config = newInstance(unclaimed ? [] : structuredClone(brands));
   if (separate) config.brands[0].overview = false;
   if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
-  const token = provision(config, 'owner', 'owner', []);
-  const reader = provision(config, 'peer', 'reader', ['tide']);
-  const editor = provision(config, 'robin', 'editor', ['tide']);
+  const token = !unclaimed && provision(config, 'owner', 'owner', []);
+  const reader = !unclaimed && provision(config, 'peer', 'reader', ['tide']);
+  const editor = !unclaimed && provision(config, 'robin', 'editor', ['tide']);
   const dbPath = join(dir, 'test.sqlite');
   const databaseUrl = process.env.POSTBOX_BROWSER_CLUSTER
     ? new URL('/browser_' + ++fixtureNumber, process.env.POSTBOX_BROWSER_CLUSTER).href : undefined;
   const now = new Date('2030-06-03T17:00:00Z');
-  await seedDemo({ config, dbPath, databaseUrl, token, now });
+  if (!unclaimed) await seedDemo({ config, dbPath, databaseUrl, token, now });
   const admin = createAdmin({ dir, config });
   const app = await createApp({ config, admin, dataDir: dir, workspaceRequest, inferenceFetch, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
   let browser;
@@ -58,12 +58,37 @@ async function desk(t, { workspaceRequest, sendBuffer, discover, publish, infere
   assert.equal((await page.innerText('.wordmark')).trim(), 'Postbox');
   assert.equal(await page.getAttribute('link[rel="icon"]', 'href'), '/postbox.svg');
   assert.ok(await page.locator('.wordmark img').evaluate(img => img.naturalWidth > 0));
+  t.after(() => assert.deepEqual(errors, []));
+  if (unclaimed) return { page, code: issueSetupCode(dir, config.instanceId) };
   await page.fill('#token', token);
   await page.click('#signin-form button');
   await page.waitForSelector('#queue .card');
-  t.after(() => assert.deepEqual(errors, []));
   return { page, now, capture, token, reader, editor, dir };
 }
+
+test('claim with a code alone, save the token and add a first brand without an ID', async t => {
+  const { page, code } = await desk(t, { unclaimed: true });
+  await page.fill('#setup-code', code);
+  const claim = page.waitForRequest('**/api/v1/setup');
+  await page.click('#setup-form button');
+  assert.deepEqual(Object.keys((await claim).postDataJSON()), ['code']);
+  await page.waitForSelector('#setup-token');
+  assert.ok(await page.isDisabled('#setup-finish'));
+  await page.check('#setup-saved');
+  await page.click('#setup-finish');
+  await page.waitForSelector('#setup-skip');
+  assert.ok(!(await page.inputValue('#setup-token')));
+  await page.fill('#settings-brand-name', '123');
+  await page.fill('#settings-brand-timezone', 'Invalid/Zone');
+  await page.click('#drawer-form button.primary');
+  await page.getByText('Invalid brand timezone').waitFor();
+  await page.fill('#settings-brand-timezone', 'Asia/Taipei');
+  await page.click('#drawer-form button.primary');
+  await page.waitForSelector('#new-idea:enabled');
+  assert.equal(await page.inputValue('#brand-filter'), 'brand-123');
+  await page.click('#new-idea');
+  assert.equal(await page.inputValue('#idea-brand'), 'brand-123');
+});
 
 test('owner sees only the remote brands permitted by the peer reader', async t => {
   // Local brands are visible in the invitation form. Give the two instances
