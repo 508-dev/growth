@@ -13,9 +13,9 @@ import { discoverNative, publishNative } from '../native.mjs';
 
 let fixtureNumber = 0;
 
-async function desk(t, { sendBuffer, discover, publish, inferenceFetch = () => assert.fail("Unexpected inference call"), separate = false, timers = false } = {}) {
+async function desk(t, { workspaceRequest, sendBuffer, discover, publish, inferenceFetch = () => assert.fail("Unexpected inference call"), separate = false, timers = false, brands = demoBrands } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'postbox-browser-'));
-  const config = newInstance(structuredClone(demoBrands));
+  const config = newInstance(structuredClone(brands));
   if (separate) config.brands[0].overview = false;
   if (sendBuffer && !discover) config.brands[0].buffer = { threads: 'test-channel' };
   const token = provision(config, 'owner', 'owner', []);
@@ -27,7 +27,7 @@ async function desk(t, { sendBuffer, discover, publish, inferenceFetch = () => a
   const now = new Date('2030-06-03T17:00:00Z');
   await seedDemo({ config, dbPath, databaseUrl, token, now });
   const admin = createAdmin({ dir, config });
-  const app = await createApp({ config, admin, dataDir: dir, inferenceFetch, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
+  const app = await createApp({ config, admin, dataDir: dir, workspaceRequest, inferenceFetch, dbPath, databaseUrl, sendBuffer, discover, publish, clock: () => now });
   let browser;
   t.after(async () => {
     await browser?.close();
@@ -66,7 +66,11 @@ async function desk(t, { sendBuffer, discover, publish, inferenceFetch = () => a
 }
 
 test('owner sees only the remote brands permitted by the peer reader', async t => {
-  const home = await desk(t);
+  // Local brands are visible in the invitation form. Give the two instances
+  // different labels so the assertions below identify only remote records.
+  const home = await desk(t, { brands: [
+    { ...demoBrands[0], name: 'River House' }, { ...demoBrands[1], name: 'West Pier' },
+  ] });
   const peer = await desk(t);
   const file = join(home.dir, 'peers.json');
   const previous = process.env.POSTBOX_PEERS_FILE;
@@ -85,9 +89,11 @@ test('owner sees only the remote brands permitted by the peer reader', async t =
   await page.click('#federation');
   await page.getByText(/Summary unavailable/).waitFor();
   const panel = await page.innerText('#drawer-object');
+  assert.match(panel, /West Pier/);
   assert.match(panel, /Tide Atlas/);
   assert.doesNotMatch(panel, /Fern & Fold/);
   assert.ok(!panel.includes(peer.reader));
+  await page.getByText(/Summary unavailable/).scrollIntoViewIfNeeded();
   await capture('federation');
 });
 
@@ -799,4 +805,171 @@ test('owner configures optional inference, previews text and edits a generated i
   await page.locator('#ideas .card').first().click();
   assert.equal(await page.locator('#assistant-panel').count(), 0);
   assert.equal(requests.length, 4);
+});
+
+test('pair workspaces, schedule across a shared brand slug, revoke and unlink', { timeout: 90000 }, async t => {
+  const source = await desk(t);
+  const origin = 'https://studio.example';
+  let offline = false;
+  const hub = await desk(t, {
+    async workspaceRequest({ origin: target, path, body, token }) {
+      if (offline) throw new Error('Offline fixture');
+      assert.equal(target, origin);
+      const response = await fetch(new URL(path, source.page.url()), {
+        method: body ? 'POST' : 'GET',
+        headers: { ...(body && { 'Content-Type': 'application/json' }), ...(token && { Authorization: 'Bearer ' + token }) },
+        body: JSON.stringify(body), redirect: 'error',
+      });
+      return { status: response.status, body: await response.json() };
+    },
+  });
+  const settings = async page => {
+    await page.click('#settings');
+    await page.click('#federation');
+    await page.waitForSelector('#workspace-settings fieldset:enabled');
+  };
+  const { page, capture } = hub;
+  await settings(source.page);
+  const invite = source.page.locator('#workspace-invite-form');
+  await invite.locator('[name=name]').fill('Alex via River House');
+  for (const id of ['tide', 'draft', 'review', 'deliver']) await invite.locator('[value=' + id + ']').check();
+  await invite.locator('[type=submit]').scrollIntoViewIfNeeded();
+  await source.capture('workspaces-invite');
+  await invite.locator('[type=submit]').click();
+  const code = source.page.locator('[data-workspace-code]');
+  await code.waitFor();
+  await settings(page);
+  const connect = page.locator('#workspace-connect-form');
+  await connect.locator('[name=name]').fill('Harbour Studio');
+  await connect.locator('[name=origin]').fill(origin);
+  await connect.locator('[name=code]').fill(await code.textContent());
+  await invite.getByRole('button', { name: 'Hide code' }).click();
+  const mutations = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/workspaces/')) {
+      mutations.push(new URL(request.url()).pathname.split('/').at(-1));
+    }
+  });
+  const failState = (times = 1) => page.route('**/api/v1/state', route => route.fulfill({
+    status: 503, json: { error: { message: 'Planner temporarily unavailable.' } },
+  }), { times });
+  const retry = page.getByRole('button', { name: 'Retry loading' });
+  const feedback = page.locator('#workspace-settings .workspace-feedback');
+  await failState(2);
+  await connect.locator('[type=submit]').click();
+  await page.waitForSelector('[data-workspace-unlink]:enabled');
+  await retry.waitFor();
+  assert.match(await feedback.innerText(), /Workspace connected.*Refresh failed/);
+  await page.locator('#drawer').evaluate(node => { node.scrollTop = 0; });
+  await capture('workspaces-retry');
+  await retry.click();
+  await feedback.filter({ hasText: 'Planner temporarily unavailable' }).waitFor();
+  assert.ok(await retry.isVisible());
+  await retry.click();
+  await retry.waitFor({ state: 'hidden' });
+  assert.deepEqual(mutations, ['connect']);
+  await page.click('#close-drawer');
+  await page.waitForSelector('#workspace-filter:enabled');
+
+  const file = join(hub.dir, 'workspaces.json');
+  const saved = await readFile(file);
+  await writeFile(file, '{');
+  await page.click('#refresh');
+  await page.locator('#workspace-view-status').filter({ hasText: 'Workspace storage is unavailable' }).waitFor();
+  assert.ok(await page.isHidden('#workspace-filter'));
+  await capture('workspaces-storage');
+  await page.locator('#queue .card').first().click();
+  await page.waitForSelector('#drawer[open]');
+  await page.click('#close-drawer');
+  await writeFile(file, saved);
+  await page.click('#refresh');
+  await page.waitForSelector('#workspace-filter:enabled');
+  assert.ok(await page.isHidden('#workspace-view-status'));
+
+  async function select(label) {
+    await page.selectOption('#workspace-filter', { label });
+    await page.waitForSelector('#workspace-filter:enabled');
+    assert.equal(await page.innerText('#workspace-filter option:checked'), label);
+  }
+  await select('Harbour Studio');
+  assert.equal(await page.innerText('#brand-filter'), 'Tide Atlas');
+  assert.equal(await page.locator('#settings, #manage-channels').filter({ visible: true }).count(), 0);
+  assert.equal(await page.locator('#queue .card').count(), 4);
+  const title = 'Sunset crossings resume';
+  await page.click('#new-idea');
+  assert.equal(await page.innerText('#drawer-workspace'), 'Harbour Studio · ' + origin);
+  await page.fill('#idea-title', title);
+  await page.click('#drawer-form button.primary');
+  await page.selectOption('#draft-channel', 'linkedin');
+  await page.fill('#draft-text', 'Our last sailing leaves the old pier at eight. Bring a jacket for the ride home.');
+  await page.click('#drawer-form button.primary');
+  for (const action of ['submit', 'approve', 'schedule']) {
+    await page.click('[data-action=' + action + ']');
+    if (action === 'schedule') await page.fill('#scheduled-at', '2030-06-06T18:30');
+    await page.click('#drawer-form button.primary');
+    await page.locator('#drawer-form button.primary').waitFor({ state: 'detached' });
+  }
+  await page.locator('[data-action=handoff]').waitFor();
+  assert.equal(await page.locator('[data-action=archive]').count(), 0);
+  await page.click('.history summary');
+  assert.match(await page.innerText('.history'), /Alex via River House/);
+  await capture('workspaces-scheduled');
+  await page.click('#close-drawer');
+  await select('All workspaces');
+  assert.equal(await page.locator('#brand-filter option').filter({ hasText: 'Tide Atlas' }).count(), 2);
+  assert.ok(await page.isDisabled('#new-idea'));
+  const remoteCard = page.locator('#queue .card').filter({ hasText: title });
+  await remoteCard.waitFor();
+  await capture('workspaces');
+  for (const [target, result] of [['#queue .card', '#drawer[open]'], ['#agenda .gap', '#idea-title']]) {
+    await failState();
+    await page.click('#refresh');
+    await page.locator('#workspace-view-status').filter({ hasText: 'last local snapshot' }).waitFor();
+    assert.equal(await remoteCard.count(), 0);
+    if (target === '#queue .card') await capture('workspaces-fallback');
+    await page.locator(target).first().click();
+    await page.waitForSelector(result);
+    assert.equal(await page.innerText('#workspace-filter option:checked'), 'Local workspace');
+    if (target === '#queue .card') await capture('workspaces-recovered');
+    await page.click('#close-drawer');
+    await select('All workspaces');
+    await remoteCard.waitFor();
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await capture('workspaces-mobile');
+  await remoteCard.click();
+  await page.locator('[data-action=handoff]').waitFor();
+  assert.equal(await page.innerText('#workspace-filter option:checked'), 'Harbour Studio');
+  await page.click('[data-action=handoff]');
+  offline = true;
+  await page.click('#drawer-form button.primary');
+  await page.locator('#workspace-message').filter({ hasText: 'before trying again' }).waitFor();
+  assert.equal(await page.locator('#queue .card').count(), 0);
+  offline = false;
+  await select('Local workspace');
+  assert.ok(!(await page.innerText('#queue')).includes(title));
+  await source.page.click('#close-drawer');
+  await source.page.click('#refresh');
+  await source.page.locator('#queue .card').filter({ hasText: title }).waitFor();
+  await settings(source.page);
+  await source.page.click('[data-workspace-revoke]');
+  await source.page.click('[data-workspace-confirm]');
+  await source.page.locator('[data-workspace-revoke]').waitFor({ state: 'detached' });
+  await select('All workspaces');
+  assert.match(await page.innerText('#workspace-view-status'), /Harbour Studio/);
+  assert.match(await page.innerText('#workspace-view-status'), /Access lost/);
+  assert.ok(!(await page.innerText('#queue')).includes(title));
+  assert.ok(await page.locator('#queue .card').count() > 0);
+  await select('Local workspace');
+  await settings(page);
+  await page.click('[data-workspace-unlink]');
+  await failState();
+  await page.click('[data-workspace-confirm]');
+  await retry.waitFor();
+  assert.match(await feedback.innerText(), /Refresh failed/);
+  await retry.click();
+  await retry.waitFor({ state: 'hidden' });
+  await page.locator('#workspace-filter').waitFor({ state: 'hidden' });
+  assert.deepEqual(mutations.filter(name => name === 'unlink'), ['unlink']);
 });

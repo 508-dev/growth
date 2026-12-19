@@ -19,9 +19,9 @@ The default browser address is local to the Docker host. For a remote machine, u
 | --- | --- |
 | `database` | PostgreSQL 17 cluster and administrator credential |
 | `connection` | Generated password for the limited Postbox database role |
-| `config` | Instance ID, brands, user key hashes, provider token files, optional assistant profiles and storage marker |
+| `config` | Instance ID, brands, user key hashes, provider token files, optional assistant profiles, workspace grants and links, and storage marker |
 
-The app runs as UID 1000. It receives the connection volume read-only. Keep all three volumes private. Provider token files and [assistant keys](assistant.md) are plaintext with mode 0600, so protect the disk and encrypt backups. An environment setting for a named account takes priority over the saved file, even when the setting is explicitly empty. Remove or revoke superseded credentials separately.
+The app runs as UID 1000. It receives the connection volume read-only. Keep all three volumes private. Provider token files, workspace link credentials and [assistant keys](assistant.md) are plaintext with mode 0600, so protect the disk and encrypt backups. An environment setting for a named account takes priority over the saved file, even when the setting is explicitly empty. Remove or revoke superseded credentials separately.
 
 ### Upgrades and images
 
@@ -89,7 +89,38 @@ To replace a lost owner token, use the same stopped-app procedure with `node cli
 
 ## Connect instances
 
-The owner can open **Settings → Connected Postbox instances** for a read-only summary. Each peer needs its own brand-scoped reader key. An unavailable peer does not hide healthy ones. No remote draft copy, provider keys or editing permissions are requested.
+### Work with another team’s posts
+
+For example, the owner of Harbour Studio can let Alex at River House schedule posts for Tide Atlas. Both installations need a claimed owner and a version of Postbox that supports invitation inspection. The receiving server must be able to reach the granting server directly over public HTTPS.
+
+1. At Harbour Studio, open **Settings → Connected Postbox instances**. In [Invite a workspace](images/workspaces-invite.png), enter an audit label such as **Alex via River House** and choose the brands to share. Select only the permissions you want to grant.
+2. Choose **Create invitation**. Share the single-use code privately with the receiving owner. It expires in 15 minutes. Anyone with the code can redeem it during that time.
+3. At River House, open the same settings. Under **Connect a workspace**, name the workspace **Harbour Studio**, verify the granting server address and enter its code. An example address is `https://studio.example`. Select a local agent only if the granting owner has allowed it. Choose **Connect workspace**.
+4. Choose **Harbour Studio** in the planner to work directly on its posts. Check the workspace and host shown in the drawer. The original server keeps the data, checks permissions on each request and records [draft activity](images/workspaces-scheduled.png) under the audit label.
+5. Choose **All workspaces** for the [combined planner](images/workspaces.png) or [mobile view](images/workspaces-mobile.png). Opening an item switches to its workspace and loads it again. Use **Refresh** for current remote reminders. Unavailable workspaces are listed separately. Return to **Local workspace** to manage connections.
+
+| Permission | Access on the selected brands |
+| --- | --- |
+| Read, always included | Brand destinations, ideas, draft text, schedules, reminders and recent activity |
+| Draft | Create ideas and drafts, edit drafts in progress or review, and submit them |
+| Review | Approve, request changes and schedule |
+| Deliver | Confirm manual handoff, create Buffer drafts and reconcile Buffer outcomes |
+| Publish publicly | Confirm a live post and reconcile public outcomes. The source must also enable direct publishing |
+| Agent access | Let one explicitly assigned receiving agent read the shared brands and create ideas and new drafts. Its activity adds ` (agent)` to the label |
+
+Choose a different audit label for each recipient. The receiving owner acts under that label. A connection grants no access to another workspace through this one. Archiving, provider and brand administration, assistant use, and grant management stay local. Scheduling never sends a post on its own.
+
+If the source moved to a new hostname, unlink its old address before connecting again. A duplicate connection leaves the invitation usable until it expires. If a connection or unlink succeeds but the planner fails to refresh, choose [Retry loading](images/workspaces-retry.png) to reload without repeating the change. In [All workspaces](images/workspaces-fallback.png), opening a cached local item [reloads it locally](images/workspaces-recovered.png). A [workspace storage warning](images/workspaces-storage.png) means local work can continue while the operator checks the file, its permissions and the instance ID. Preserve the original file and check backups before making repairs.
+
+**To stop access**, choose **Revoke** on the granting server. This invalidates a pending code or blocks future requests for that grant, including agent access. It cannot cancel an already accepted provider request. **Unlink** on the receiving server removes its saved connection only. Revoke and pair again to change scope. If pairing was interrupted, inspect outgoing grants and revoke any unused grant before issuing another invitation.
+
+The receiving server supports up to eight distinct connections. Use a public HTTPS DNS name with no path, credentials, query or fragment. All resolved addresses must be public. Redirects, local hosts and private networks are refused. A proxy requiring interactive sign-in ahead of the API will block pairing. No environment changes or restarts are needed to pair.
+
+Protect `workspaces.json` in the private configuration volume. The granting side stores hashes of codes and access keys. The receiving side stores scoped credentials in this file with mode 0600. Review grants after restoring a backup because older configuration can restore previously revoked grants. Keep owner keys and provider secrets on their own installations.
+
+### Counts only
+
+The owner can also open **Settings → Connected Postbox instances** for a [read-only summary](images/federation.png). Each peer needs its own brand-scoped reader key. An unavailable peer does not hide healthy ones. No remote draft copy, provider keys or editing permissions are requested.
 
 On the receiving server, set `POSTBOX_PEERS_FILE` to the path of a private JSON file readable by the app, for example `/data/peers.json`. Supply a list of up to 32 objects. Each object has a display `name`, an HTTPS `origin` without a path, and the scoped reader `token` from that installation. Use only trusted origins. HTTP is accepted solely for loopback testing. Redirects are refused.
 

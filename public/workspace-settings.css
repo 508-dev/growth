@@ -1,0 +1,139 @@
+.workspace-settings {
+  display: grid;
+  gap: .8rem;
+  margin-block: .75rem 1.25rem;
+  min-width: 0;
+}
+
+.workspace-settings .workspace-controls {
+  display: grid;
+  gap: .75rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.workspace-pairing, .workspace-record-lists {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  align-items: start;
+  gap: .65rem;
+}
+
+.workspace-card {
+  display: grid;
+  min-width: 0;
+  gap: .65rem;
+  padding: .85rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.workspace-card h3 {
+  margin: 0;
+  font: 1.2rem Georgia, serif;
+}
+
+.workspace-card button, .workspace-settings > button {
+  justify-self: start;
+}
+
+.workspace-field {
+  display: grid;
+  gap: .2rem;
+  min-width: 0;
+  font-size: .86rem;
+  font-weight: 650;
+}
+
+.workspace-field :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.workspace-card fieldset {
+  display: grid;
+  min-width: 0;
+  gap: .4rem;
+  margin: 0;
+  padding: .3rem 0 0;
+  border: 0;
+}
+
+.workspace-card legend {
+  padding: 0;
+  font-size: .86rem;
+  font-weight: 700;
+}
+
+.workspace-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: .45rem;
+  font-size: .87rem;
+  cursor: pointer;
+}
+
+.workspace-choice input {
+  margin: .25rem 0 0;
+  accent-color: var(--accent);
+}
+
+.workspace-choice small { display: block; }
+
+.workspace-feedback, .workspace-code-box, .workspace-confirm {
+  padding: .65rem;
+  border-radius: 6px;
+  background: var(--wash);
+  font-size: .87rem;
+}
+
+.workspace-code-box {
+  display: grid;
+  gap: .35rem;
+}
+
+.workspace-code-box code {
+  overflow-wrap: anywhere;
+  user-select: all;
+  font-size: 1rem;
+}
+
+.workspace-record {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .5rem;
+  padding-top: .65rem;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.workspace-record > button { padding: .3rem .55rem; }
+
+.workspace-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+}
+
+.workspace-confirm p { flex-basis: 100%; }
+
+@media (max-width: 600px) {
+  .workspace-field :is(input, select) { font-size: 16px; }
+}
+
+.workspace-records { display: grid; gap: .45rem; }
+
+.workspace-records > h3 {
+  margin: 0;
+  font: 1.2rem Georgia, serif;
+}
+
+.workspace-code-box [role="status"]:empty { display: none; }

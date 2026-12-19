@@ -37,7 +37,7 @@ The owner can save a token file under the private data directory or set the envi
 
 For [Instagram](images/direct-instagram.png), use a stable, publicly accessible JPEG. Choose **Open image** to review the file on its host. Postbox does not load remote images automatically. Meta fetches the file when publishing. Everyone with access to this draft can read the URL. Avoid private links or credentials in it. Review the actual image separately and use immutable URLs because changing the content behind a URL cannot be detected by Postbox.
 
-Approve the draft. You can publish it now or schedule a reminder. A scheduled draft becomes eligible when due. The owner must still [confirm the brand, profile and copy](images/direct-confirm.png), check the box and press **Publish publicly now**. Treat every post as public. No background worker posts on your behalf. Editing the copy or image clears approval and scheduling.
+Approve the draft. You can publish it now or schedule a reminder. A scheduled draft becomes eligible when due. The owner or a [delegate with publishing permission](hosting.md#connect-instances) must still [confirm the brand, profile and copy](images/direct-confirm.png), check the box and press **Publish publicly now**. Treat every post as public. No background worker posts on your behalf. Editing the copy or image clears approval and scheduling.
 
 - **Published** records the [remote identifier](images/direct-published.png) returned by the provider. A Bluesky post with a recognized record URI also has a **View post** link. A manually confirmed post may have no identifier.
 - **Rejected** returns to the prior approval or schedule. Check the credential, identity, provider limits and content before another attempt.

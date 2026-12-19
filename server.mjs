@@ -9,6 +9,7 @@ import { sendBufferDraft } from './buffer.mjs';
 import { measureText } from './public/text-length.js';
 import { createCatalog } from './catalog.mjs';
 import { createInference } from './inference.mjs';
+import { createWorkspaces } from './workspaces.mjs';
 
 const active = new Set(['draft', 'review', 'approved', 'scheduled']);
 const staticFiles = new Map([
@@ -20,6 +21,10 @@ const staticFiles = new Map([
   ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
   ['/calendar.css', ['calendar.css', 'text/css; charset=utf-8']],
   ['/text-length.js', ['text-length.js', 'text/javascript; charset=utf-8']],
+  ['/workspace-settings.js', ['workspace-settings.js', 'text/javascript; charset=utf-8']],
+  ['/workspace-settings.css', ['workspace-settings.css', 'text/css; charset=utf-8']],
+  ['/workspaces.js', ['workspaces.js', 'text/javascript; charset=utf-8']],
+  ['/workspaces.css', ['workspaces.css', 'text/css; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
 
@@ -84,9 +89,28 @@ function expired(row, now) {
   return row.expiresAt !== null && row.expiresAt <= now;
 }
 
+const delegatedActionPermissions = new Map([
+  ['edit', 'draft'], ['submit', 'draft'],
+  ['approve', 'review'], ['request_changes', 'review'], ['schedule', 'review'],
+  ['handoff', 'deliver'], ['buffer', 'deliver'], ['publish', 'publish'],
+]);
+
 function actions(row, user, channel, now) {
-  const owner = user.role === 'owner';
+  if (!user.delegated) return workflowActions(row, user.role, channel, now);
   if (user.role === 'agent') return [];
+
+  return workflowActions(row, 'owner', channel, now).filter(action => {
+    if (action === 'resolve') {
+      return user.permissions.includes(row.status === 'publish_uncertain' ? 'publish' : 'deliver');
+    }
+    if (action === 'edit' && !['draft', 'review'].includes(row.status)) return false;
+    return user.permissions.includes(delegatedActionPermissions.get(action));
+  });
+}
+
+function workflowActions(row, role, channel, now) {
+  const owner = role === 'owner';
+  if (role === 'agent') return [];
   if (['uncertain', 'publish_uncertain'].includes(row.status)) return owner ? ['resolve'] : [];
   if (!active.has(row.status)) return [];
   const result = owner ? ['archive'] : [];
@@ -134,8 +158,10 @@ function viewIdea(row, now) {
 }
 
 export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExisting, config, admin, dataDir,
-  inferenceFetch, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
+  inferenceFetch, workspaceRequest, clock = () => new Date(), sendBuffer = sendBufferDraft, publish = publishNative, discover }) {
   const inference = admin && dataDir && createInference({ dir: dataDir, HttpError, fetchImpl: inferenceFetch });
+  const workspaces = admin && dataDir && createWorkspaces({ dir: dataDir, config, clock, HttpError,
+    request: workspaceRequest });
   const db = await openDatabase({ dbPath, databaseUrl, onDisconnect, requireExisting, instanceId: config.instanceId });
   const now = () => clock().toISOString();
   const sql = query => db.prepare(query);
@@ -238,8 +264,18 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
     const accounts = user.role === 'owner' ? {
       accounts: await catalog.accounts(), settingsEnabled: !!admin, inference: inference?.info(),
     } : {};
+    const identity = { name: user.name, role: user.role };
+    if (user.role === 'delegate') identity.permissions = user.permissions;
+    if (user.role === 'owner' && workspaces) {
+      try {
+        accounts.workspaces = workspaces.info(user).links;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.code !== 'workspace_storage_unavailable') throw error;
+        accounts.workspaceError = { code: error.code, message: error.message };
+      }
+    }
     return {
-      ...base, user: { name: user.name, role: user.role }, brands, networks: catalog.networks,
+      ...base, user: identity, brands, networks: catalog.networks,
       ...accounts, ideas, drafts, activity, gaps,
     };
   }
@@ -437,12 +473,13 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
   function authenticate(request) {
     const match = /^Bearer ([^\s]{1,1024})$/i.exec(request.headers.authorization ?? '');
     const hash = match && createHash('sha256').update(match[1]).digest('hex');
-    const user = hash && config.users.find(user => user.tokenHash === hash);
+    const user = hash && (config.users.find(user => user.tokenHash === hash) ?? workspaces?.authenticate(hash));
     if (!user) throw new HttpError(401, 'unauthorized', 'A valid bearer token is required.');
-    return {
-      ...user,
-      brands: config.brands.filter(brand => user.role === 'owner' || user.brandIds.includes(brand.id)),
-    };
+    const brands = config.brands.filter(brand => user.role === 'owner' || user.brandIds.includes(brand.id));
+    if (user.delegated && brands.length === 0) {
+      throw new HttpError(403, 'forbidden', 'This token has no available brands.');
+    }
+    return { ...user, brands };
   }
 
   async function route(request, response) {
@@ -473,7 +510,32 @@ export async function createApp({ dbPath, databaseUrl, onDisconnect, requireExis
       return admin.setup(body, HttpError);
     }
     if (admin && !admin.claimed()) throw new HttpError(403, 'setup_required', 'Set up this instance first.');
+    const method = request.method;
+    if (method === 'POST' && ['/api/v1/workspaces/inspect', '/api/v1/workspaces/redeem'].includes(path)) {
+      if (!workspaces) missing();
+      if (request.headers.authorization !== undefined) {
+        throw new HttpError(403, 'forbidden', 'Pairing requires an invitation code.');
+      }
+      return workspaces.handle({ path, method, body: await readJson(request), response });
+    }
     const user = authenticate(request);
+    if (user.delegated) {
+      const state = method === 'GET' && path === '/api/v1/state';
+      const create = method === 'POST' && ['/api/v1/ideas', '/api/v1/drafts'].includes(path);
+      const action = method === 'POST' && /^\/api\/v1\/drafts\/[a-f0-9-]{36}\/[a-z_]+$/.test(path);
+      if (!state && !(create && (user.role === 'agent' || user.permissions.includes('draft'))) &&
+          !(action && user.role === 'delegate')) {
+        throw new HttpError(403, 'forbidden', 'This token cannot access this resource.');
+      }
+    }
+    if (path === '/api/v1/workspaces' || path.startsWith('/api/v1/workspaces/')) {
+      if (!workspaces) missing();
+      if (!['owner', 'agent'].includes(user.role)) {
+        throw new HttpError(403, 'forbidden', 'This token cannot access workspaces.');
+      }
+      const body = method === 'POST' ? await readJson(request) : undefined;
+      return workspaces.handle({ path, method, user, body, response });
+    }
     if (request.method === 'GET' && path === '/api/v1/federation') {
       if (user.role !== 'owner') throw new HttpError(403, 'forbidden', 'Federation requires an owner.');
       return readFederation();

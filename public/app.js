@@ -1,5 +1,7 @@
 import { renderAgenda, renderQueue, scheduleFields, rememberGap, resetPlanner } from './calendar.js';
 import { mountAssistant, mountSettings } from './assistant.js';
+import { mountWorkspaceSettings } from './workspace-settings.js';
+import { localView, combinedView, workspacePath, workspaceKey, ownState, mayCreate, mayAct, combineStates } from './workspaces.js';
 import { measureText } from './text-length.js';
 
 const get = (id) => document.getElementById(id);
@@ -55,6 +57,11 @@ const historyLabels = {
 
 let token = '';
 let state;
+let localState;
+let links = [];
+let workspaceView = localView;
+let targets = new Map();
+const workspaceGaps = new Map();
 let panel;
 let writing = false;
 let reading = 0;
@@ -83,38 +90,163 @@ function notice(message, error = false) {
   feedback.hidden = !message;
 }
 
-async function api(path, payload) {
+async function localApi(path, payload, signal) {
   const response = await fetch('/api/v1' + path, {
     method: payload === undefined ? 'GET' : 'POST',
     headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: payload === undefined ? undefined : JSON.stringify(payload),
-    cache: 'no-store',
+    cache: 'no-store', signal,
   });
   const result = await response.json().catch(() => null);
   if (!response.ok) {
     const message = result?.error?.message;
-    throw new Error(typeof message === 'string' && message ? message : 'The request failed.');
+    throw Object.assign(new Error(typeof message === 'string' && message ? message : 'The request failed.'), { status: response.status });
   }
   if (!result || typeof result !== 'object') throw new Error('The server returned an unexpected response.');
   return result;
 }
 
+function api(path, payload) {
+  if (workspaceView === localView) return localApi(path, payload);
+  const action = /^\/drafts\/([^/]+)\/([a-z_]+)$/.exec(path);
+  const allowed = payload !== undefined && state.brands.length > 0 && (action
+    ? mayAct(state, state.drafts.find(({ id }) => encodeURIComponent(id) === action[1]), action[2])
+    : ['/ideas', '/drafts'].includes(path) && mayCreate(state));
+  if (workspaceView === combinedView || !allowed) throw new Error('This workspace does not allow that action.');
+  return localApi(workspacePath(workspaceView, path), payload);
+}
+
+function workspaceStatus(message) {
+  const status = get('workspace-view-status');
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function currentLink() {
+  return links.find(({ id }) => id === workspaceView);
+}
+
+function emptyWorkspace(user = {
+  name: currentLink()?.name || 'Workspace',
+  role: localState.user.role === 'agent' ? 'agent' : 'delegate',
+  permissions: [],
+}) {
+  return { now: localState.now, networks: [], brands: [], ideas: [], drafts: [], activity: [], user };
+}
+
+async function loadRemote(link, user) {
+  const snapshot = await localApi(workspacePath(link.id, '/state'), undefined, AbortSignal.timeout(15000));
+  return ownState(snapshot, link, user);
+}
+
 async function refresh(updatePanel = true) {
   const session = ++sessionVersion;
   reading++;
+  get('workspace-filter').disabled = true;
   try {
-    const next = await api('/state');
+    const next = await localApi('/state');
+    let eligible = next.workspaces || [];
+    let linksUnavailable = false;
+    if (next.user.role === 'agent') {
+      try {
+        eligible = (await localApi('/workspaces')).links || [];
+      } catch (error) {
+        linksUnavailable = error.status !== 404;
+        if (linksUnavailable && workspaceView !== localView) throw error;
+      }
+    }
     if (session !== sessionVersion) return;
-    state = next;
+    localState = next;
+    links = eligible;
+    targets.clear();
+    if (workspaceView !== localView && (workspaceView === combinedView ? !links.length : !currentLink())) {
+      get('drawer').close();
+      workspaceView = localView;
+      notice('The selected workspace is no longer available.', true);
+    }
+    if (workspaceView === localView) {
+      state = next;
+      workspaceStatus(next.workspaceError?.message || (linksUnavailable ? 'Connected workspaces are unavailable. Refresh to try again.' : ''));
+    } else if (workspaceView === combinedView) {
+      workspaceStatus('Loading connected workspaces…');
+      const results = await Promise.allSettled(links.map(async (link) => [link.id, link.name, await loadRemote(link, next.user)]));
+      if (session !== sessionVersion) return;
+      const available = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+      const unavailable = results.flatMap((result, index) => result.status === 'rejected'
+        ? [links[index].name + ' · ' + (result.reason?.message || 'Workspace unavailable.')]
+        : []);
+      ({ state, targets } = combineStates(next, available));
+      workspaceStatus(unavailable.join(' / '));
+    } else {
+      const link = currentLink();
+      workspaceStatus('Loading ' + link.name + '…');
+      const snapshot = await loadRemote(link, next.user);
+      if (session !== sessionVersion) return;
+      state = snapshot;
+      workspaceStatus(link.origin);
+    }
     render();
-    if (updatePanel && panel?.type === 'draft') renderDraftContext(panel.id);
+    if (updatePanel && get('drawer').open && panel?.type === 'draft') renderDraftContext(panel.id);
+  } catch (error) {
+    if (session !== sessionVersion) return;
+    if (workspaceView !== localView) {
+      if (workspaceView === combinedView) {
+        ({ state, targets } = combineStates(localState, []));
+      } else {
+        targets.clear();
+        state = emptyWorkspace(state.user);
+      }
+      get('drawer').close();
+      workspaceStatus(workspaceView === combinedView
+        ? 'Showing the last local snapshot. Open an item to reload it or refresh to see all workspaces.'
+        : error.message || 'Workspace unavailable. Refresh to try again.');
+      render();
+    }
+    throw error;
   } finally {
     reading--;
+    if (!reading) get('workspace-filter').disabled = false;
   }
 }
 
+async function switchWorkspace(view, open) {
+  if (writing || reading || !canDiscardForm()) return;
+  get('drawer').close();
+  clearFormGuard();
+  panel = undefined;
+  workspaceView = view;
+  targets.clear();
+  resetPlanner();
+  notice('');
+  workspaceStatus('Loading workspace…');
+  state = view === localView ? localState : emptyWorkspace();
+  render();
+  try {
+    await refresh(false);
+    if (token && workspaceView === view) open?.();
+  } catch (error) {
+    if (token && workspaceView === localView) notice(error.message || 'Could not refresh the local workspace.', true);
+  }
+}
+
+function openWorkspaceItem(kind, key, date) {
+  const target = targets.get(kind + ':' + key);
+  if (!target) return;
+  const view = target.workspace || localView;
+  return switchWorkspace(view, () => {
+    const item = state[kind].find(({ id }) => id === target.id);
+    if (!item) {
+      notice('This item is no longer available.', true);
+      return;
+    }
+    if (kind === 'drafts') openDraft(item.id);
+    else if (kind === 'ideas') openIdea(item.id);
+    else openNewIdea(item.id, date);
+  });
+}
+
 function canRefreshReminders() {
-  return token && state && !document.hidden && !get('workspace').hidden &&
+  return token && state && workspaceView === localView && !document.hidden && !get('workspace').hidden &&
     !get('drawer').open && !writing && !reading;
 }
 
@@ -123,11 +255,15 @@ setInterval(async () => {
   const session = sessionVersion;
   backgroundReading = true;
   try {
-    const next = await api('/state');
+    const next = await localApi('/state');
     if (session !== sessionVersion || !canRefreshReminders()) return;
     const changed = JSON.stringify({ ...state, now: next.now }) !== JSON.stringify(next) ||
       next.brands.some(({ timezone }) => localDate(state.now, timezone) !== localDate(next.now, timezone));
-    state = next;
+    localState = state = next;
+    if (next.user.role === 'owner') {
+      links = next.workspaces || [];
+      workspaceStatus(next.workspaceError?.message || '');
+    }
     if (changed) render();
   } catch {
     // Leave the current workspace intact during a transient network outage.
@@ -270,11 +406,11 @@ function inView(brand, view) {
 function renderBrandFilter() {
   const filter = get('brand-filter');
   const separate = state.brands.filter((brand) => brand.overview === false).length;
-  const mixed = separate > 0 && separate < state.brands.length;
+  const showOverview = separate > 0 && (workspaceView === combinedView || separate < state.brands.length);
   const entries = state.brands.map(({ id, name }) => [id, name]);
-  if (state.brands.length > 1) {
+  if (state.brands.length > 1 || showOverview) {
     const all = [allBrandsView, 'All brands'];
-    if (mixed) entries.unshift([overviewView, 'Overview'], all);
+    if (showOverview) entries.unshift([overviewView, 'Overview'], all);
     else if (separate === 0) entries.unshift(all);
     else entries.push(all);
   }
@@ -286,6 +422,17 @@ function renderBrandFilter() {
 }
 
 function render() {
+  const selector = get('workspace-filter');
+  options(selector, [[localView, 'Local workspace'],
+    ...links.map(({ id, name }) => [id, name]),
+    ...(links.length ? [[combinedView, 'All workspaces']] : []),
+  ], workspaceView);
+  selector.value = workspaceView;
+  get('workspace-control').hidden = !links.length;
+  const combined = workspaceView === combinedView;
+  const local = workspaceView === localView;
+  const owner = local && state.user.role === 'owner';
+  const canCreate = local || mayCreate(state);
   const focused = document.activeElement;
   const focusKey = focused?.dataset.focusKey;
   const fallbackKey = focused?.closest('.day')?.querySelector('.day-heading')?.dataset.focusKey;
@@ -301,17 +448,23 @@ function render() {
   const ctx = {
     state, view, brands, drafts, get, node, button, brandTone, brandIdentity, localDate,
     displayTime, dateLabel, offsetDate, badge, draftTitle, destinationLabel, destinationFor,
-    draftAttention, statuses, openDraft, openNewIdea, render,
+    draftAttention, statuses, render,
+    openDraft: combined ? (id) => openWorkspaceItem('drafts', id) : openDraft,
+    openNewIdea: combined ? (id, date) => openWorkspaceItem('brands', id, date) : openNewIdea,
   };
   const { name, role } = state.user;
   get('identity').textContent = name.trim().toLowerCase() === role ? name : name + ' · ' + role;
-  get('new-idea').disabled = !state.brands.length;
-  get('manage-channels').hidden = state.user.role !== 'owner';
-  get('settings').hidden = state.user.role !== 'owner';
+  get('new-idea').disabled = combined || !canCreate || !state.brands.length;
+  get('manage-channels').hidden = !owner;
+  get('settings').hidden = !owner;
   get('idea-count').textContent = ideas.length;
   renderAgenda(ctx);
+  for (const gap of agenda.querySelectorAll('.gap')) {
+    const target = targets.get('brands:' + gap.dataset.focusKey.slice('gap:0000-00-00:'.length));
+    if (combined ? !target || (target.workspace && !mayCreate(target.snapshot)) : !canCreate) gap.remove();
+  }
   get('ideas').replaceChildren(...ideas.map((idea) => {
-    const card = button('', () => openIdea(idea.id), 'card');
+    const card = button('', () => combined ? openWorkspaceItem('ideas', idea.id) : openIdea(idea.id), 'card');
     card.dataset.focusKey = 'idea:' + idea.id;
     card.append(node('span', idea.title, 'card-title'), brandIdentity(brandFor(idea.brandId), idea.source));
     if (idea.expired) card.append(badge('Expired', 'attention'));
@@ -364,6 +517,10 @@ function clearFormGuard() {
 
 function canDiscardForm() {
   if (assistantGuard?.isPending()) {
+    if (panel?.type === 'federation') {
+      drawerError('Wait for the workspace update to finish.');
+      return false;
+    }
     if (panel?.type === 'settings') {
       drawerError('Wait for the profile change to finish.');
       return false;
@@ -382,7 +539,11 @@ function focusForm(control, block = 'nearest') {
 function showPanel(type, id, title) {
   if (!canDiscardForm()) return false;
   clearFormGuard();
-  panel = { type, id };
+  panel = { type, id, workspace: workspaceView };
+  const link = currentLink();
+  const context = get('drawer-workspace');
+  context.textContent = link ? link.name + ' · ' + link.origin : '';
+  context.hidden = !link;
   const heading = get('drawer-title');
   heading.textContent = title;
   heading.tabIndex = -1;
@@ -415,8 +576,11 @@ function textField(form, id, label, maxLength, { multiline = false, required = t
 function makeForm(label, submit) {
   const form = node('form');
   const save = node('button', label, 'primary');
+  const workspace = workspaceView;
+  const sessionToken = token;
   form.addEventListener('submit', (event) => {
     event.preventDefault();
+    if (!form.isConnected || !get('drawer').open || workspace !== workspaceView || sessionToken !== token || reading) return;
     submit();
   });
   get('drawer-form').replaceChildren(form);
@@ -433,12 +597,13 @@ function makeForm(label, submit) {
 }
 
 async function write(path, payload, onSuccess, onSaved) {
-  if (writing) return;
+  const dialog = get('drawer');
+  if (writing || reading || !dialog.open || panel?.workspace !== workspaceView) return;
   writing = true;
   window.addEventListener('beforeunload', warnBeforeUnload);
   notice('');
   sessionVersion++;
-  const dialog = get('drawer');
+  const workspace = workspaceView;
   dialog.classList.add('is-saving');
   const controls = [...dialog.querySelectorAll('button')].filter((control) => !control.disabled);
   for (const control of controls) control.disabled = true;
@@ -448,11 +613,13 @@ async function write(path, payload, onSuccess, onSaved) {
     try {
       result = await api(path, payload);
     } catch (error) {
-      drawerError(error.message || 'Could not save.');
+      const message = error.message || 'Could not save.';
+      drawerError(message);
       try {
         await refresh();
+        if (!dialog.open || workspaceView !== workspace) notice(message, true);
       } catch {
-        notice('The workspace could not refresh.', true);
+        notice(message, true);
       }
       return;
     }
@@ -475,10 +642,14 @@ async function write(path, payload, onSuccess, onSaved) {
       (typeof result.message === 'string' && result.message.trim() ? result.message : fallback);
     try {
       await refresh(false);
+      if (workspaceView !== workspace) {
+        if (handoffMessage) notice(handoffMessage, true);
+        return;
+      }
       onSuccess(result);
       if (handoffMessage) drawerError(handoffMessage);
     } catch {
-      if (handoffMessage) {
+      if (handoffMessage && workspace === localView) {
         state.drafts = state.drafts.map((draft) => draft.id === result.draft.id ? result.draft : draft);
         render();
         onSuccess(result);
@@ -486,7 +657,7 @@ async function write(path, payload, onSuccess, onSaved) {
         notice('Refresh to load the latest workspace.');
       } else {
         dialog.close();
-        notice('Saved. Refresh to load the latest workspace.');
+        notice(handoffMessage || 'Saved. Refresh to load the latest workspace.', Boolean(handoffMessage));
       }
     }
   } finally {
@@ -498,6 +669,7 @@ async function write(path, payload, onSuccess, onSaved) {
 }
 
 function openNewIdea(brandId = state.brands.find((brand) => inView(brand, get('brand-filter').value))?.id, date) {
+  if (reading || workspaceView === combinedView || (workspaceView !== localView && !mayCreate(state))) return;
   if (!showPanel('new-idea', null, 'New idea')) return;
   const { form, finish } = makeForm('Save idea', () => {
     write('/ideas', { brandId: brand.value, title: title.value.trim(), body: body.value }, ({ idea }) => {
@@ -508,7 +680,7 @@ function openNewIdea(brandId = state.brands.find((brand) => inView(brand, get('b
       }
       openIdea(idea.id, false);
     }, ({ idea }) => {
-      if (date && idea.brandId === brandId) rememberGap(idea.id, date);
+      if (date && idea.brandId === brandId) workspaceGaps.set(workspaceKey(workspaceView, idea.id), date);
     });
   });
   const brand = field(form, 'idea-brand', 'Brand', node('select'));
@@ -564,13 +736,14 @@ function viewPostLink(draft, destination) {
 }
 
 function openIdea(id, focusComposer = true) {
+  if (reading) return;
   const idea = state.ideas.find((item) => item.id === id);
-  if (!showPanel('idea', id, idea.title)) return;
+  if (!idea || !showPanel('idea', id, idea.title)) return;
   const context = get('drawer-object');
   context.append(brandIdentity(brandFor(idea.brandId)));
   if (idea.body) context.append(node('p', idea.body, 'prose'));
   if (idea.expiresAt) context.append(node('p', (idea.expired ? 'Expired ' : 'Expires ') + displayTime(idea.expiresAt, brandFor(idea.brandId).timezone), 'subtle'));
-  if (idea.expired) return;
+  if (idea.expired || (workspaceView !== localView && !mayCreate(state))) return;
   const destinations = brandFor(idea.brandId).channels.filter((destination) => !destination.archived);
   if (!destinations.length) {
     context.append(node('p', 'No active destinations for this brand.', 'empty'));
@@ -603,7 +776,7 @@ function openIdea(id, focusComposer = true) {
   };
   channel.addEventListener('change', updateChannel);
   updateChannel();
-  assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: copy, destination: selected, idea, info: state.inference, api });
+  if (workspaceView === localView) assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: copy, destination: selected, idea, info: state.inference, api });
   finish();
   if (focusComposer) focusForm(channel);
 }
@@ -637,6 +810,16 @@ function renderDraftContext(id) {
   } else if (ownerDirect && draft.status === 'scheduled' && !draft.due) {
     target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
   }
+  const delegatedPublish = workspaceView !== localView && state.user.role === 'delegate' &&
+    state.user.permissions.includes('publish');
+  if (delegatedPublish && direct && !draft.expired && ['approved', 'scheduled'].includes(draft.status)) {
+    if (destination.archived || !destination.canPublish ||
+        ((draft.status === 'approved' || draft.due) && !mayAct(state, draft, 'publish'))) {
+      target.append(node('p', 'Direct publishing is unavailable for this destination. Check with the workspace owner.', 'subtle'));
+    } else if (draft.status === 'scheduled' && !draft.due) {
+      target.append(node('p', 'Publish becomes available when this draft is due.', 'subtle'));
+    }
+  }
   if (draft.scheduledAt) target.append(node('p', 'Scheduled · ' + displayTime(draft.scheduledAt, brand.timezone), 'subtle'));
   const expiresAt = state.ideas.find((idea) => idea.id === draft.ideaId)?.expiresAt;
   if (expiresAt) target.append(node('p', (draft.expired ? 'Idea expired ' : 'Idea expires ') + displayTime(expiresAt, brand.timezone), 'subtle'));
@@ -658,6 +841,7 @@ function renderDraftContext(id) {
     }
   }));
   for (const action of draft.allowedActions) {
+    if (workspaceView !== localView && !mayAct(state, draft, action)) continue;
     if (action === 'publish' && !(draft.status === 'approved' || (draft.status === 'scheduled' && draft.due))) continue;
     const name = action === 'resolve' && draft.status === 'publish_uncertain' ? 'Resolve public post' : action === 'schedule' && draft.status === 'scheduled' ? 'Reschedule' : labels[action];
     if (!name) continue;
@@ -684,8 +868,9 @@ function renderDraftContext(id) {
 }
 
 function openDraft(id) {
+  if (reading) return;
   const draft = state.drafts.find((item) => item.id === id);
-  if (!showPanel('draft', id, draftTitle(draft))) return;
+  if (!draft || !showPanel('draft', id, draftTitle(draft))) return;
   renderDraftContext(id);
 }
 
@@ -695,7 +880,7 @@ function showAction(draft, action, name) {
   drawerError('');
   const submit = () => {
     const latest = state.drafts.find((item) => item.id === draft.id);
-    if (!latest?.allowedActions.includes(action)) {
+    if (!latest?.allowedActions.includes(action) || (workspaceView !== localView && !mayAct(state, latest, action))) {
       drawerError('This action is no longer available.');
       return;
     }
@@ -722,6 +907,8 @@ function showAction(draft, action, name) {
   heading.tabIndex = -1;
   form.setAttribute('aria-labelledby', heading.id);
   form.append(heading);
+  const link = currentLink();
+  if (link) form.append(node('p', link.name + ' · ' + link.origin, 'workspace-context subtle'));
   let payload = () => ({});
   let focus = heading;
   if (action === 'edit') {
@@ -735,7 +922,7 @@ function showAction(draft, action, name) {
     }
     liveUsage(form, text, () => destinationFor(draft));
     const image = destinationFor(draft).provider === 'instagram' ? instagramImageField(form, 'edit-image-url', draft.imageUrl || '') : null;
-    assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: text, destination: () => destinationFor(draft),
+    if (workspaceView === localView) assistantGuard = mountAssistant({ form, onGuardChange: updateGuard, input: text, destination: () => destinationFor(draft),
       idea: state.ideas.find(item => item.id === draft.ideaId), info: state.inference, api });
     payload = () => image ? { text: text.value, imageUrl: image.value.trim() || null } : { text: text.value };
   } else if (action === 'request_changes') {
@@ -743,6 +930,8 @@ function showAction(draft, action, name) {
     focus = note;
     payload = () => ({ note: note.value });
   } else if (action === 'schedule') {
+    const gap = workspaceGaps.get(workspaceKey(workspaceView, draft.ideaId));
+    if (gap) rememberGap(draft.ideaId, gap);
     payload = scheduleFields({ form, draft, brand: brandFor(draft.brandId), state, field, node, drawerError, displayTime });
   } else if (action === 'resolve') {
     const direct = draft.status === 'publish_uncertain';
@@ -803,6 +992,7 @@ function accountCapacity(account) {
 }
 
 function manageChannels(message = '') {
+  if (workspaceView !== localView || state?.user.role !== 'owner') return;
   if (!showPanel('channels', null, 'Channels')) return;
   const context = get('drawer-object');
   const actions = node('div', null, 'actions');
@@ -1089,6 +1279,7 @@ function browserTimezone() {
 }
 
 function openSettings(message = '') {
+  if (workspaceView !== localView || state?.user.role !== 'owner') return;
   if (!showPanel('settings', null, 'Settings')) return;
   const context = get('drawer-object');
   const controls = node('div', null, 'actions');
@@ -1166,6 +1357,7 @@ function openBrandForm(brand) {
 }
 
 async function openFederation() {
+  if (workspaceView !== localView || state?.user.role !== 'owner') return;
   if (!showPanel('federation', null, 'Connected Postbox instances')) return;
   const view = panel;
   const context = get('drawer-object');
@@ -1173,13 +1365,25 @@ async function openFederation() {
   actions.append(button('← Settings', () => openSettings()), button('Refresh summaries', openFederation));
   const results = node('div', 'Loading summaries…', 'catalog-section');
   results.setAttribute('aria-live', 'polite');
-  context.append(actions, results);
+  const workspaceSettings = node('section', null, 'catalog-section');
+  context.append(actions, workspaceSettings, results);
+  assistantGuard = mountWorkspaceSettings({
+    container: workspaceSettings, brands: state.brands, api: localApi,
+    onGuardChange: updateGuard,
+    onChange: async () => {
+      await refresh(false);
+      if (localState.workspaceError) throw new Error(localState.workspaceError.message);
+    },
+  });
+  updateGuard();
   try {
     const { peers } = await api('/federation');
     if (panel !== view || !get('drawer').open) return;
     results.replaceChildren();
     if (!peers.length) {
-      results.append(node('p', 'No instances configured. Set POSTBOX_PEERS_FILE on the server to a JSON file listing peers for read-only brand summaries.', 'empty'));
+      results.append(node('p', 'No additional summary feeds.', 'subtle'));
+    } else {
+      results.append(node('h3', 'Read-only summary feeds'));
     }
     for (const peer of peers) {
       const card = node('section', null, 'account-card');
@@ -1366,7 +1570,14 @@ get('sign-out').addEventListener('click', () => {
   resetPlanner();
   token = '';
   sessionVersion++;
-  state = undefined;
+  workspaceGaps.clear();
+  state = localState = undefined;
+  links = [];
+  workspaceView = localView;
+  targets.clear();
+  workspaceStatus('');
+  get('workspace-filter').replaceChildren();
+  get('drawer-workspace').textContent = '';
   panel = undefined;
   get('drawer').close();
   get('drawer-object').replaceChildren();
@@ -1388,6 +1599,13 @@ get('sign-out').addEventListener('click', () => {
 get('settings').addEventListener('click', () => openSettings());
 get('manage-channels').addEventListener('click', () => manageChannels());
 get('brand-filter').addEventListener('change', render);
+get('workspace-filter').addEventListener('change', ({ currentTarget }) => {
+  const view = currentTarget.value;
+  currentTarget.value = workspaceView;
+  switchWorkspace(view).then(() => {
+    if (token && !get('workspace-control').hidden) currentTarget.focus();
+  });
+});
 get('view-all-brands').addEventListener('click', () => {
   const filter = get('brand-filter');
   filter.value = allBrandsView;
@@ -1397,10 +1615,10 @@ get('view-all-brands').addEventListener('click', () => {
 get('new-idea').addEventListener('click', () => openNewIdea());
 get('refresh').addEventListener('click', async () => {
   if (writing || reading || !canDiscardForm()) return;
-  if (hasEdits()) get('drawer').close();
+  if (hasEdits() || workspaceView !== localView) get('drawer').close();
+  notice('');
   try {
     await refresh();
-    notice('');
   } catch (error) {
     notice(error.message || 'Could not refresh.', true);
   }

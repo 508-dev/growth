@@ -9,6 +9,9 @@
 !database.mjs
 !demo.mjs
 !federation.mjs
+!grants.mjs
+!workspace-http.mjs
+!workspaces.mjs
 !inference.mjs
 !inference-adapters.mjs
 !native.mjs
